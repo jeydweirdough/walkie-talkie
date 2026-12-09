@@ -1,0 +1,110 @@
+package app.walkie.transport
+
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
+import java.io.IOException
+
+/**
+ * In-memory simulation of Nearby Connections semantics for JVM tests:
+ * advertise/discover, two-sided accept, reliable ordered bytes, disconnects.
+ * This is a SIMULATION — it does not validate any real radio behaviour.
+ */
+class FakeNetwork(var authDigits: String = "4821") {
+    internal val nodes = mutableMapOf<String, FakeTransport>()
+
+    fun node(endpointId: String) = FakeTransport(endpointId, this).also { nodes[endpointId] = it }
+
+    /** Both sides observe an unexpected disconnect (e.g. out of range). */
+    fun breakLink(a: String, b: String) {
+        val ta = nodes.getValue(a)
+        val tb = nodes.getValue(b)
+        if (ta.connected.remove(b) && tb.connected.remove(a)) {
+            ta.emit(TransportEvent.Disconnected(b))
+            tb.emit(TransportEvent.Disconnected(a))
+        }
+        ta.accepted.remove(b); tb.accepted.remove(a)
+    }
+}
+
+class FakeTransport(val endpointId: String, private val net: FakeNetwork) : Transport {
+    private val channel = Channel<TransportEvent>(Channel.UNLIMITED)
+    override val events: Flow<TransportEvent> = channel.receiveAsFlow()
+
+    var advertisingName: String? = null
+    var discovering = false
+    internal val accepted = mutableSetOf<String>()
+    internal val connected = mutableSetOf<String>()
+
+    /** Outgoing byte filter: return null to drop, or modified bytes. */
+    var outgoingFilter: (ByteArray) -> ByteArray? = { it }
+
+    fun emit(event: TransportEvent) {
+        channel.trySend(event)
+    }
+
+    private fun other(id: String) = net.nodes[id] ?: throw IOException("unknown endpoint $id")
+
+    override suspend fun startAdvertising(localName: String) {
+        advertisingName = localName
+        net.nodes.values.filter { it !== this && it.discovering }
+            .forEach { it.emit(TransportEvent.EndpointFound(endpointId, localName)) }
+    }
+
+    override suspend fun startDiscovery() {
+        discovering = true
+        net.nodes.values.filter { it !== this && it.advertisingName != null }
+            .forEach { emit(TransportEvent.EndpointFound(it.endpointId, it.advertisingName!!)) }
+    }
+
+    override fun stopAdvertising() { advertisingName = null }
+    override fun stopDiscovery() { discovering = false }
+
+    override suspend fun requestConnection(localName: String, endpointId: String) {
+        val other = other(endpointId)
+        val remoteName = other.advertisingName ?: throw IOException("endpoint not advertising")
+        emit(TransportEvent.ConnectionRequested(endpointId, remoteName, net.authDigits, incoming = false))
+        other.emit(TransportEvent.ConnectionRequested(this.endpointId, localName, net.authDigits, incoming = true))
+    }
+
+    override suspend fun acceptConnection(endpointId: String) {
+        val other = other(endpointId)
+        accepted += endpointId
+        if (this.endpointId in other.accepted) {
+            connected += endpointId
+            other.connected += this.endpointId
+            emit(TransportEvent.Connected(endpointId))
+            other.emit(TransportEvent.Connected(this.endpointId))
+        }
+    }
+
+    override suspend fun rejectConnection(endpointId: String) {
+        val other = other(endpointId)
+        accepted -= endpointId
+        other.accepted -= this.endpointId
+        emit(TransportEvent.ConnectionFailed(endpointId, "rejected"))
+        other.emit(TransportEvent.ConnectionFailed(this.endpointId, "rejected"))
+    }
+
+    override suspend fun send(endpointId: String, bytes: ByteArray) {
+        if (endpointId !in connected) throw IOException("not connected to $endpointId")
+        val out = outgoingFilter(bytes) ?: return
+        other(endpointId).emit(TransportEvent.Received(this.endpointId, out))
+    }
+
+    /** Like Nearby: the initiator gets no Disconnected callback, the remote does. */
+    override fun disconnect(endpointId: String) {
+        val other = net.nodes[endpointId] ?: return
+        accepted -= endpointId
+        other.accepted -= this.endpointId
+        if (connected.remove(endpointId) && other.connected.remove(this.endpointId)) {
+            other.emit(TransportEvent.Disconnected(this.endpointId))
+        }
+    }
+
+    override fun stopAll() {
+        connected.toList().forEach(::disconnect)
+        stopAdvertising()
+        stopDiscovery()
+    }
+}
