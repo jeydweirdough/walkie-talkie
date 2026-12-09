@@ -104,7 +104,7 @@ fun SetupDialog(onReady: () -> Unit, onDismiss: () -> Unit) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("No internet or mobile data needed — just these:", style = MaterialTheme.typography.bodyMedium)
                 SetupRow(
-                    label = "Nearby permissions",
+                    label = "Nearby & microphone permissions",
                     ok = readiness.missingPermissions.isEmpty(),
                     fixLabel = if (askedPermissions) "Open settings" else "Allow",
                     tag = "setup_permissions",

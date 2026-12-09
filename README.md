@@ -1,68 +1,72 @@
-# Walkie — offline Push-to-Talk (Phase 1 PoC)
+# Walkie — offline Push-to-Talk walkie-talkie
 
-**Open. Connect. Talk.** Offline-first, decentralized walkie-talkie for events and nearby teams.
-No internet, SIM, router, server, account or password.
+**Open. Connect. Talk.** An offline-first, decentralized walkie-talkie for events and nearby teams.
+It needs no internet, SIM, router, server, account or password.
 
-> **Current status:** Phase 1–3 of the development order — minimal project, local identity,
-> and a **two-device offline connectivity proof of concept**. No audio, QR, Radar UI, groups or
-> frequencies yet. Those phases are blocked until this PoC passes on physical devices (see below).
+> **Status (v0.2):** every feature phase is implemented and passes the JVM test suite, which runs on a
+> **simulated** network. **Nothing has been validated on physical phones yet**: real radio range,
+> audio quality, latency and battery use are still unknown. Run the acceptance tests below and report
+> the results.
 
-## Implementation plan
+## Features
 
-| # | Phase | Status |
-|---|-------|--------|
-| 1 | Minimal Android project (Kotlin, Compose, Gradle KTS, single module) | ✅ done |
-| 2 | Nickname + Keystore device identity | ✅ done |
-| 3 | Two-device offline discovery, pairing, signed handshake, heartbeat, reconnect | ✅ code + simulated tests · ⏳ **physical validation pending** |
-| 4 | QR invitations (offline gen + bundled scanner) and Radar discovery | ⛔ blocked on 3 |
-| 5 | Real-time PTT audio (Opus 16 kHz mono, 20 ms frames, jitter buffer, floor control) | ⛔ |
-| 6 | Groups + temporary peer coordinator (star hub, coordinator failover) | ⛔ |
-| 7 | Virtual frequencies + Frequency Jump | ⛔ |
-| 8 | Foreground service, screen-locked RX, Bluetooth headset routing | ⛔ |
-| 9 | Reliability/performance validation | ⛔ |
-| 10 | UI refinement | ⛔ |
+| Area | What it does |
+|---|---|
+| Identity | Nickname (duplicates allowed) + non-exportable Keystore EC P-256 device key |
+| Groups | Create, discover, join, leave, rejoin. Open or invite-only. Roles: Creator, Participant |
+| QR invites | Generated offline (ZXing). Scanned offline (CameraX + ZXing). The QR holds a temporary 12 h invite token, **never a group key**, and the token itself never goes over the air (see below) |
+| Radar | Lists nearby groups with name, open/invite-only status and whether you're already a member. **No distance, direction or signal strength**, because none of these are measured |
+| Frequencies | Five default channels (CH 01 General … CH 05 Security). The creator can add, rename and remove them, and changes sync to everyone |
+| Frequency Jump | Previous/next, direct pick, favorites, jump back, busy and listener indicators. Switching releases the floor first and keeps the connection |
+| PTT | Half-duplex hold-to-talk, floor control per frequency, busy/denied state, incoming speaker name, 60 s transmission limit with countdown, beeps and vibration (each can be turned off) |
+| Audio | 16 kHz mono, 20 ms frames, Opus ~20 kbps (MediaCodec, Android 10+), μ-law fallback on older phones, 60 ms jitter buffer, stale/late-frame rejection, bounded queues. Nothing is recorded or stored |
+| Noise reduction | `VOICE_COMMUNICATION` source, platform NoiseSuppressor + AGC + echo canceller when available, plus a 120 Hz high-pass filter and an adaptive noise gate (−18 dB between words) |
+| Background | Foreground service (microphone + connected device), wake lock and low-latency Wi-Fi lock, so reception works with the screen locked. The notification has a Leave button |
+| Headsets | Routing prefers Bluetooth headset, then wired/USB, then loudspeaker, and reroutes when a headset connects or disconnects. Other audio is ducked while someone talks |
 
-## Architecture (lightweight, one module)
-
-```
-app/src/main/java/app/walkie/
-├── WalkieApp.kt          composition root (manual DI, single-threaded app scope)
-├── MainActivity.kt
-├── identity/             who am I
-│   ├── IdentityCrypto    deviceId = SHA-256(pubkey)[0..16] hex; ECDSA verify
-│   ├── KeystoreIdentity  non-exportable EC P-256 key in Android Keystore
-│   ├── Nickname          display-name rules (duplicates allowed)
-│   └── ProfileStore      DataStore persistence of nickname
-├── transport/            how bytes move (swappable)
-│   ├── Transport         interface + events (future: RFCOMM, Wi-Fi Direct)
-│   └── NearbyTransport   Nearby Connections, Strategy.P2P_STAR
-├── link/                 link-layer protocol + state machine
-│   ├── WireCodec         [ver][type][payload] HELLO / AUTH / PING / PONG
-│   ├── EndpointName      "1|<shortId>|<nick>" advertisement (untrusted)
-│   ├── LinkState         explicit per-peer phases
-│   └── LinkManager       pairing, handshake, heartbeat, liveness, reconnect
-└── ui/                   low-fidelity Compose (Nickname, Connect, Diagnostics)
-```
-
-### Connection state machine
+## Architecture (one module, manual DI)
 
 ```
-REQUESTING → CONFIRM_CODE → AWAITING_PEER → HANDSHAKING → READY
-     └──────── reject / failure / timeout / disconnect ─────────→ removed
+transport/  Transport interface · NearbyTransport (P2P_STAR) — swappable for RFCOMM / Wi-Fi Direct later
+link/       LinkManager: auto-accept, mutual signed handshake bound to the transport channel token,
+            2 s heartbeat, 8 s liveness, opaque App frames for authenticated peers only
+group/      GroupSession (membership, coordinator, floor, relay, failover) · GroupCodec · Advert ·
+            Invites (QR + HMAC proof) · FloorControl · Election · DataStoreGroupStore
+audio/      AudioEngine (capture → effects → VoiceDsp → Opus/μ-law; jitter → decode → AudioTrack) ·
+            AudioRouter (headsets, focus) · CueFeedback (tones, vibration)
+service/    WalkieService (foreground, locks, notification)
+ui/         Home · Radar · Scan · Walkie (PTT) · Group (people, channels, QR, settings, diagnostics)
 ```
 
-* **CONFIRM_CODE:** both users check that the Nearby authentication code matches on both screens.
-  This guards against a man-in-the-middle on the transport.
-* **HANDSHAKING:** each side sends `HELLO(nickname, publicKey, nonce)`. It then sends
-  `AUTH = sign("walkie-auth-v1" ‖ peerNonce ‖ ownNonce)` with its Keystore key. The receiver derives
-  the deviceId from the public key and verifies the signature. Timeout is 10 s.
-* **READY:** the peer counts as *reachable* only while it is READY **and** heard from within 6 s.
-  A 2 s ping heartbeat gives the RTT, the sequence-gap count and liveness.
-* **Recovery:** after an unexpected loss of a verified peer, the discovering side restarts discovery
-  and reconnects automatically (3 attempts, 3 s backoff). It accepts without a prompt only when the
-  re-signed identity matches the one already verified. A manual disconnect never auto-reconnects.
-* **Battery:** discovery stops once a link is READY. Nothing is persisted except the nickname and the
-  Keystore key, and trust is kept in memory only.
+**Threads:** link and group state machines run on a single `walkie-net` thread. Audio runs on two
+urgent-priority threads (capture, playback). The UI only observes StateFlows.
+
+### Topology: a star with a temporary coordinator
+
+* The creator's phone starts as **coordinator**. It advertises `G1|<groupId12>|o/i|<epoch>|<coord8>|<name>`,
+  admits members, keeps the roster/channel list, arbitrates the floor per channel and **relays voice** only from
+  the current floor holder to members tuned to the same channel. There is no multi-hop mesh.
+* **Joining:** an open group admits anyone. An invite-only group admits a known member, or a joiner who
+  sends `HMAC-SHA256(inviteToken, "walkie-join-v1"|groupId|joinerId|coordinatorId)`. The proof is bound to
+  both authenticated identities, so it can't be replayed, and the token is never transmitted.
+* **Link security:** each side signs `"walkie-auth-v2" ‖ peerNonce ‖ ownNonce ‖ nearbyAuthToken`. A relaying
+  man-in-the-middle sees two different channel tokens and fails verification, so there's no manual code check.
+* **Coordinator failure:** members enter *Reconnecting*. The online members, sorted by device ID, take
+  over in turn: rank 0 waits 3 s, rank n waits 3 + 5n s, unless a coordinator for the group reappears first.
+  The new coordinator advertises epoch + 1, and the others rejoin automatically, keeping their frequency.
+* **Partitions:** a coordinator left with no members keeps scanning. If it finds another coordinator of the
+  same group with a higher epoch (or the same epoch and a lower ID), it yields and joins it. Two
+  coordinators that both still have members aren't merged automatically (see limitations).
+* **Honesty:** a peer is shown as connected only after the signed handshake and while heartbeats arrive.
+  While recovering, PTT is disabled and the screen says "Reconnecting".
+
+### Voice path
+
+```
+mic → AudioRecord(VOICE_COMMUNICATION) → NS/AGC/AEC → HPF + gate → Opus 20 ms
+   → [frames buffered until floor granted, max 300 ms] → coordinator → same-channel listeners
+   → JitterBuffer(60 ms, cap 500 ms, stale drop, gap skip) → Opus decode → AudioTrack(voice)
+```
 
 ## Build (debug APK)
 
@@ -151,74 +155,70 @@ To disable the updater for a build, pass `-Pwalkie.updateRepo=` (blank).
 
 ## Device setup checklist
 
-Before Host/Find, the app checks that the phone is ready and shows one-tap fixes:
+Before you create, join, scan or open the radar, the app checks that the phone is ready and offers one-tap fixes:
 
 | Item | Why | Required |
 |---|---|---|
-| Nearby permissions (Location + Nearby devices / Bluetooth) | Nearby Connections checks location on **every** Android version, including 13+ | ✅ |
+| Nearby & microphone permissions (Location, Nearby devices/Bluetooth, Microphone; Notifications on 13+) | Nearby checks location on **every** Android version. The microphone is needed for PTT | ✅ (notifications optional) |
 | Bluetooth on | Discovery and the base link | ✅ |
 | Location on | Android only returns Bluetooth scan results while Location is on | ✅ |
 | Wi-Fi on | Faster, longer-range link (no network needed) | Recommended |
 
-Nearby errors are translated into actions. For example, `STATUS_RADIO_ERROR` becomes "Turn Bluetooth
-and Wi-Fi on, or toggle them". Permission and radio errors show a **Fix** button that reopens the checklist.
+The camera permission is requested only on the Scan screen.
 
-## Automated tests
+## Automated tests (54 JVM + 2 Compose UI)
 
-| Suite | What it covers | Kind |
-|---|---|---|
-| `IdentityCryptoTest` | deviceId format and stability, signature verify and tamper rejection | JVM |
-| `NicknameTest` | trim/collapse, length, control chars, unicode | JVM |
-| `WireCodecTest` | round-trips, version/truncation/trailing/oversize rejection | JVM |
-| `EndpointNameTest` | advertisement encode/decode, foreign names ignored | JVM |
-| `NearbyPermissionsTest` | runtime permission set per API 26 / 31 / 33 | JVM |
-| `PeerStatusTest` | UI never shows "Reachable" unless READY and responsive | JVM |
-| `LinkManagerTest` (15) | pair/confirm/reject, duplicate nicknames, impostor signature, handshake timeout, RTT/heartbeat, liveness loss and recovery, sequence gaps, malformed frames, discovery stop, auto-reconnect with re-verification, give-up, manual disconnect, stop-all | JVM, **simulated transport** |
-| `ScreensTest` (androidTest) | nickname validation, code dialog, connect button, "Not responding" label | Compose UI, needs device/emulator |
+| Suite | What it covers |
+|---|---|
+| `LinkManagerTest` | mutual handshake, app frames only after auth, **MITM (different channel tokens) rejected**, impostor key rejected, incoming rejected when not hosting, liveness timeout |
+| `GroupSessionTest` | open join from the radar, invite-only (no invite / valid QR / forged token), **audio only reaches the same frequency**, second talker denied, pre-grant buffering, switching releases the floor + jump back, 60 s-style timeout, creator-only channel edits, **coordinator failover with epoch bump and kept frequency** |
+| `GroupPureTest` | codec round-trips and junk rejection, advert parsing, invite URI + proof binding/expiry/rotation, floor exclusivity/timeout, election ranking/yield, jitter reorder/stale/gap/bound, μ-law accuracy, resampler, noise gate |
+| `IdentityCryptoTest`, `NicknameTest`, `WireCodecTest`, `NearbyPermissionsTest`, `ReleasesTest` | identity, names, link framing, permissions per API level, updater parsing |
+| `ScreensTest` (androidTest) | nickname validation, radar Join vs Scan QR |
 
-⚠️ JVM tests use `FakeNetwork`, an in-memory **simulation**. They do **not** validate radios,
-Nearby behaviour, range, or battery. That validation happens only through the physical tests below.
+⚠️ The group and link tests run on `FakeNetwork`, an in-memory **simulation**. They prove the protocol
+logic. They do **not** validate radios, Nearby behaviour, range, audio quality, latency or battery.
 
-## Physical-device acceptance tests (Phase 3 gate)
+## Physical-device acceptance tests
 
-**Setup:** two Android phones (API 26+, ideally different vendors) with the debug APK installed.
-**Turn mobile data OFF and disconnect from every Wi-Fi network** (Wi-Fi radio and Bluetooth ON).
-Location ON on Android ≤ 12. Record the device models, Android versions, and results.
+**Setup:** 2–4 phones (API 26+, ideally different vendors; at least one Android 10+ for Opus).
+Mobile data OFF and no Wi-Fi network joined (Wi-Fi and Bluetooth radios ON). Record the models,
+Android versions and results, and capture `adb logcat -s WT.Link WT.Nearby WT.Audio` for any failure.
 
 | ID | Steps | Pass criteria |
 |---|---|---|
-| P1 Identity | Fresh install → enter nickname → kill app → reopen | Nickname persists; the 8-char ID stays the same across restarts and differs between phones |
-| P2 Permissions | Tap Host, deny permissions; tap again and grant | Denial shows a banner and no crash; after granting, hosting starts |
-| P3 Discovery | A: Host. B: Find | A appears on B within 10 s with A's nickname + ID "(unverified)" |
-| P4 Pairing | B taps Connect | Both phones show a dialog with the **same** code |
-| P5 Reject | A taps Reject | Both return to idle; nothing shows as linked |
-| P6 Verified link | Repeat P4, both tap "Codes match" | Both show "● Reachable" and "Verified ID" equal to the other phone's own ID within 5 s; B's Find turns off |
-| P7 Latency | Open diagnostics, wait 30 s, tap Ping | RTT shown (record median); ping counts rising; **gaps = 0** |
-| P8 Duplicate names | Give both phones the same nickname, pair | Each still shows the other's distinct verified ID |
-| P9 Range loss | Walk B away until the link drops (or toggle B's Bluetooth/Wi-Fi off and on) | A never shows "Reachable" for B while no messages arrive ("Not responding" or removed); B shows "Reconnecting to …" |
-| P10 Recovery | Bring B back within range | B reconnects **without a code prompt**, "Verified ID" unchanged; diagnostics reconnect attempts ≥ 1 |
-| P11 Give-up | Stop hosting on A, break the link | After 3 attempts B shows "Could not reconnect to …" |
-| P12 Manual disconnect | Tap Disconnect on B | Both idle, no automatic reconnect |
-| P13 Range | Line-of-sight indoors/outdoors, note the distance at the first drop | Record the distance (no pass/fail yet) |
-| P14 Resources | 10 min linked with diagnostics open | Record the memory trend and battery drop; memory must stay flat |
-| P15 Offline proof | During P6–P7, confirm in Settings that no network is connected | Link works with zero connectivity |
+| A1 Setup | Fresh install, enter a nickname, tap Create group | Checklist appears if anything is missing; after fixing it, the Walkie screen shows CH 01 General, "Hosting · 1 connected" |
+| A2 Radar | B: Radar | A's group appears within ~10 s with its name and "Open"; no distance is shown |
+| A3 Join | B: Join | Both show 2 connected within ~10 s; B's home screen later lists the group under "Your groups" |
+| A4 PTT | A holds PTT and speaks, then releases | Beep, "ON AIR" countdown; B hears A, sees "A is talking", then "Channel clear". Record the perceived delay |
+| A5 Busy | While A talks, B presses PTT | B gets the busy tone/vibration and "Channel busy"; A isn't interrupted |
+| A6 Isolation | B switches to CH 02; A talks on CH 01 | B hears nothing; CH 01 shows ● busy in B's channel list |
+| A7 Jump | B: ◀ ▶, favorite CH 03, Back | Channel changes instantly, the connection stays up, favorites persist after rejoin |
+| A8 Noise | Talk next to a fan or music | Background noise between words is clearly reduced; speech stays intelligible |
+| A9 Screen off | Lock B's screen for 5 min while A talks every minute | B keeps receiving; the notification shows the channel/speaker |
+| A10 Headset | Connect a Bluetooth headset to B | Audio moves to the headset and the mic switches with it (diagnostics → route) |
+| A11 Invite-only | Create an invite-only group; C uses the radar | The radar shows "Invite only · Scan QR"; scanning A's QR joins; a QR from another group is refused |
+| A12 Rotate | Creator taps New invite; scan the old QR on D | D is refused ("invalid") |
+| A13 Failover | 3 phones; the host leaves (or force-stops the app) | The others show "Reconnecting", then one becomes host (epoch 2) within ~15 s and the third rejoins on the same channel |
+| A14 Range | Walk apart until audio drops, then return | It never claims to be connected while silent; it rejoins automatically when back in range |
+| A15 Battery | 30 min in a group, screen off, occasional talk | Record the battery drop and memory trend (diagnostics) |
+| A16 Offline proof | Confirm in Settings that no network is connected during A3–A6 | Everything works with zero connectivity |
 
-Capture `adb logcat -s WT.Link WT.Nearby` for every failure.
+## Diagnostics (debug builds, Group screen)
 
-**Phase 4+ does not start until P1–P12 and P15 pass on at least two physical devices.**
+Shows role, phase, epoch, radio state, per-peer secure/handshaking state, RTT (with a one-way estimate of
+RTT/2), ping gaps, current frequency, encoder, last TX bitrate, sent/received/relayed frames, jitter buffer
+depth/late/gaps/overflow, audio route, active effects, reconnect attempts, memory, battery and a rolling log.
+Any metric that isn't measured shows as `unavailable`.
 
-## Diagnostics (debug builds only)
+## Known limitations
 
-Shows connection state, reachable/linked peers, per-peer RTT, ping counts and sequence gaps,
-reconnect attempts, Java/native memory, battery level and current, and a rolling event log.
-Active frequency and audio bitrate are explicitly marked **unavailable** because those features
-don't exist yet.
-
-## Known limitations of this PoC
-
+* **Not yet validated on real devices** (see the table above).
+* A star hub over Nearby practically supports about 7 connected phones per group (`MAX_MEMBERS`).
+* If two coordinators of one group **both** still have members after a partition heals, they aren't merged
+  automatically. Members can leave and rejoin.
+* Opus encoding needs Android 10+. Older phones send μ-law (~128 kbps), which may stutter over a
+  Bluetooth-only link. Every phone can decode both.
+* Voice is relayed over Nearby's authenticated, encrypted channel. There's no extra end-to-end voice
+  encryption on top, so the coordinator relays the audio in the clear within the app.
 * The app declares `INTERNET`, used only by the optional updater. Communication stays fully offline.
-* The screen is kept on while the app is open. There is no foreground service yet (Phase 8), so the
-  link can drop in the background.
-* Trust for auto-reconnect lasts only for the current app session and is not persisted.
-* The handshake signing runs on the main thread (about a millisecond for each link).
-* The advertised nickname is fixed when Host or Find starts. To change it, stop first.

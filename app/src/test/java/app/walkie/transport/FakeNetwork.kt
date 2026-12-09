@@ -10,7 +10,9 @@ import java.io.IOException
  * advertise/discover, two-sided accept, reliable ordered bytes, disconnects.
  * This is a SIMULATION — it does not validate any real radio behaviour.
  */
-class FakeNetwork(var authDigits: String = "4821") {
+class FakeNetwork {
+    /** Channel token each side sees. Different tokens per side simulate a relaying MITM. */
+    var tokenFor: (self: String, other: String) -> ByteArray = { a, b -> (minOf(a, b) + maxOf(a, b)).toByteArray() }
     internal val nodes = mutableMapOf<String, FakeTransport>()
 
     fun node(endpointId: String) = FakeTransport(endpointId, this).also { nodes[endpointId] = it }
@@ -72,8 +74,8 @@ class FakeTransport(val endpointId: String, private val net: FakeNetwork) : Tran
     override suspend fun requestConnection(localName: String, endpointId: String) {
         val other = other(endpointId)
         val remoteName = other.advertisingName ?: throw IOException("endpoint not advertising")
-        emit(TransportEvent.ConnectionRequested(endpointId, remoteName, net.authDigits, incoming = false))
-        other.emit(TransportEvent.ConnectionRequested(this.endpointId, localName, net.authDigits, incoming = true))
+        emit(TransportEvent.ConnectionRequested(endpointId, remoteName, net.tokenFor(this.endpointId, endpointId), incoming = false))
+        other.emit(TransportEvent.ConnectionRequested(this.endpointId, localName, net.tokenFor(endpointId, this.endpointId), incoming = true))
     }
 
     override suspend fun acceptConnection(endpointId: String) {
@@ -95,8 +97,11 @@ class FakeTransport(val endpointId: String, private val net: FakeNetwork) : Tran
         other.emit(TransportEvent.ConnectionFailed(this.endpointId, "rejected"))
     }
 
-    override suspend fun send(endpointId: String, bytes: ByteArray) {
-        if (endpointId !in connected) throw IOException("not connected to $endpointId")
+    var sentBytes = 0L
+
+    override fun send(endpointId: String, bytes: ByteArray) {
+        if (endpointId !in connected) return // Nearby fails the task asynchronously; nothing delivered
+        sentBytes += bytes.size
         val out = outgoingFilter(bytes) ?: return
         other(endpointId).emit(TransportEvent.Received(this.endpointId, out))
     }

@@ -12,6 +12,9 @@ sealed interface WireMessage {
     class Auth(val signature: ByteArray) : WireMessage
     data class Ping(val seq: Int, val sentAtMs: Long) : WireMessage
     data class Pong(val seq: Int, val sentAtMs: Long) : WireMessage
+
+    /** Opaque application payload, only accepted after authentication. */
+    class App(val payload: ByteArray) : WireMessage
 }
 
 class WireException(message: String) : Exception(message)
@@ -27,6 +30,8 @@ object WireCodec {
     private const val T_AUTH = 2
     private const val T_PING = 3
     private const val T_PONG = 4
+    private const val T_APP = 5
+    const val MAX_APP_BYTES = 30_000
 
     fun encode(message: WireMessage): ByteArray {
         val bytes = ByteArrayOutputStream(64)
@@ -53,6 +58,11 @@ object WireCodec {
                     out.writeInt(message.seq)
                     out.writeLong(message.sentAtMs)
                 }
+                is WireMessage.App -> {
+                    require(message.payload.size <= MAX_APP_BYTES) { "app payload too large" }
+                    out.writeByte(T_APP)
+                    out.writeBlob(message.payload)
+                }
             }
         }
         return bytes.toByteArray()
@@ -75,6 +85,7 @@ object WireCodec {
                     T_AUTH -> WireMessage.Auth(input.readBlob(MAX_SIG_BYTES))
                     T_PING -> WireMessage.Ping(input.readInt(), input.readLong())
                     T_PONG -> WireMessage.Pong(input.readInt(), input.readLong())
+                    T_APP -> WireMessage.App(input.readBlob(MAX_APP_BYTES))
                     else -> throw WireException("unknown message type $type")
                 }
                 if (input.available() != 0) throw WireException("trailing bytes")

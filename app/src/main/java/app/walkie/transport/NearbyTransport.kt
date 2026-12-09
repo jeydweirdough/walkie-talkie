@@ -37,7 +37,7 @@ class NearbyTransport(context: Context) : Transport {
     override val events: Flow<TransportEvent> = channel.receiveAsFlow()
 
     private fun emit(event: TransportEvent) {
-        Log.d(TAG, "event $event")
+        if (event !is TransportEvent.Received) Log.d(TAG, "event $event")
         channel.trySend(event)
     }
 
@@ -57,7 +57,7 @@ class NearbyTransport(context: Context) : Transport {
                 TransportEvent.ConnectionRequested(
                     endpointId = endpointId,
                     name = info.endpointName,
-                    authDigits = info.authenticationDigits,
+                    authToken = info.rawAuthenticationToken ?: info.authenticationDigits.toByteArray(),
                     incoming = info.isIncomingConnection,
                 )
             )
@@ -107,8 +107,9 @@ class NearbyTransport(context: Context) : Transport {
         client.rejectConnection(endpointId).await()
     }
 
-    override suspend fun send(endpointId: String, bytes: ByteArray) {
-        client.sendPayload(endpointId, Payload.fromBytes(bytes)).await()
+    override fun send(endpointId: String, bytes: ByteArray) {
+        client.sendPayload(endpointId, Payload.fromBytes(bytes))
+            .addOnFailureListener { Log.w(TAG, "send to $endpointId failed: ${it.message}") }
     }
 
     override fun disconnect(endpointId: String) = client.disconnectFromEndpoint(endpointId)

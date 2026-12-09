@@ -7,6 +7,8 @@ import org.junit.Test
 
 class NearbyPermissionsTest {
     private val location = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+    private val mic = Manifest.permission.RECORD_AUDIO
+    private val notify = Manifest.permission.POST_NOTIFICATIONS
     private val bt = listOf(
         Manifest.permission.BLUETOOTH_SCAN,
         Manifest.permission.BLUETOOTH_ADVERTISE,
@@ -20,19 +22,19 @@ class NearbyPermissionsTest {
     }
 
     @Test fun oreoNeedsFineLocation() {
-        assertEquals(location, NearbyPermissions.toRequest(26))
-        assertEquals(listOf(Manifest.permission.ACCESS_FINE_LOCATION), NearbyPermissions.essential(26))
+        assertEquals(location + mic, NearbyPermissions.toRequest(26))
+        assertEquals(listOf(Manifest.permission.ACCESS_FINE_LOCATION, mic), NearbyPermissions.essential(26))
     }
 
     @Test fun android12AcceptsApproximateLocation() {
-        assertEquals(location + bt, NearbyPermissions.toRequest(31))
-        assertEquals(listOf(Manifest.permission.ACCESS_COARSE_LOCATION) + bt, NearbyPermissions.essential(31))
+        assertEquals(location + bt + mic, NearbyPermissions.toRequest(31))
+        assertEquals(listOf(Manifest.permission.ACCESS_COARSE_LOCATION) + bt + mic, NearbyPermissions.essential(31))
     }
 
     @Test fun android13AddsNearbyWifi() {
-        assertEquals(location + bt + Manifest.permission.NEARBY_WIFI_DEVICES, NearbyPermissions.toRequest(33))
+        assertEquals(location + bt + Manifest.permission.NEARBY_WIFI_DEVICES + mic + notify, NearbyPermissions.toRequest(33))
         assertEquals(
-            listOf(Manifest.permission.ACCESS_COARSE_LOCATION) + bt + Manifest.permission.NEARBY_WIFI_DEVICES,
+            listOf(Manifest.permission.ACCESS_COARSE_LOCATION) + bt + Manifest.permission.NEARBY_WIFI_DEVICES + mic,
             NearbyPermissions.essential(33),
         )
     }

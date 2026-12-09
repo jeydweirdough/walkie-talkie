@@ -1,17 +1,25 @@
 package app.walkie.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -19,88 +27,135 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.walkie.BuildConfig
+import app.walkie.group.GroupPhase
+import app.walkie.group.InviteCode
+import app.walkie.group.RadarEntry
+import app.walkie.group.SavedGroup
 import app.walkie.identity.Nickname
-import app.walkie.link.LinkState
-import app.walkie.link.NearbyEndpoint
-import app.walkie.link.Peer
-import app.walkie.link.PeerPhase
-import app.walkie.update.UpdateState
+import kotlin.math.cos
+import kotlin.math.sin
 
-private val BigButton = Modifier.heightIn(min = 64.dp)
+internal val BigButton = Modifier.heightIn(min = 64.dp)
+internal val Accent = Color(0xFFFFB300)
+
+enum class Screen { HOME, RADAR, SCAN, GROUP }
 
 @Composable
 fun WalkieRoot(vm: MainViewModel) {
     val profile by vm.profile.collectAsStateWithLifecycle()
-    val link by vm.link.collectAsStateWithLifecycle()
+    val group by vm.group.collectAsStateWithLifecycle()
+    val saved by vm.saved.collectAsStateWithLifecycle()
     val update by vm.update.collectAsStateWithLifecycle()
     var editingNickname by rememberSaveable { mutableStateOf(false) }
+    var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
 
     val context = LocalContext.current
-    // Action waiting for the phone to be ready (permissions, Bluetooth, Location).
     var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     fun whenReady(action: () -> Unit) {
         if (checkReadiness(context).ready) action() else pendingAction = action
     }
     pendingAction?.let { action ->
         SetupDialog(
-            onReady = { pendingAction = null; vm.clearError(); action() },
+            onReady = { pendingAction = null; vm.clearMessage(); action() },
             onDismiss = { pendingAction = null },
         )
     }
 
-    MaterialTheme {
+    val inSession = group.phase == GroupPhase.JOINED || group.phase == GroupPhase.RECOVERING
+    BackHandler(enabled = screen != Screen.HOME) {
+        if (screen == Screen.RADAR) vm.stopRadar()
+        screen = Screen.HOME
+    }
+
+    MaterialTheme(colorScheme = darkColorScheme(primary = Accent, onPrimary = Color.Black)) {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.safeDrawingPadding().padding(16.dp)) {
+                group.message?.let { msg ->
+                    Banner(
+                        text = msg,
+                        fixLabel = if (group.radioProblem) "Fix" else null,
+                        onFix = { pendingAction = {} },
+                        onDismiss = vm::clearMessage,
+                    )
+                }
                 when {
                     !profile.loaded -> Unit
                     profile.nickname == null || editingNickname -> NicknameScreen(
                         initial = profile.nickname.orEmpty(),
                         onSave = { vm.saveNickname(it); editingNickname = false },
                     )
-
-                    else -> ConnectScreen(
+                    inSession && screen == Screen.GROUP -> GroupScreen(
+                        state = group,
+                        profile = profile,
+                        vm = vm,
+                        onBack = { screen = Screen.HOME },
+                    )
+                    inSession -> WalkieScreen(state = group, vm = vm, onOpenGroup = { screen = Screen.GROUP })
+                    group.phase == GroupPhase.CONNECTING -> ConnectingScreen(group.joiningName.orEmpty(), onCancel = vm::leave)
+                    screen == Screen.RADAR -> RadarScreen(
+                        entries = group.radar,
+                        scanning = group.scanning,
+                        onJoin = { vm.join(it) },
+                        onScan = { vm.stopRadar(); screen = Screen.SCAN },
+                        onBack = { vm.stopRadar(); screen = Screen.HOME },
+                    )
+                    screen == Screen.SCAN -> ScanScreen(
+                        onInvite = { code -> screen = Screen.HOME; whenReady { vm.joinWithInvite(code) } },
+                        onBack = { screen = Screen.HOME },
+                    )
+                    else -> HomeScreen(
                         nickname = profile.nickname!!,
-                        shortId = vm.localDeviceId.take(8),
-                        state = link,
-                        actions = ConnectActions(
-                            host = { if (link.advertising) vm.stopHosting() else whenReady { vm.startHosting() } },
-                            find = { if (link.discovering) vm.stopFinding() else whenReady { vm.startFinding() } },
-                            fixSetup = { pendingAction = {} },
-                            connect = vm::connect,
-                            confirm = vm::confirm,
-                            reject = vm::reject,
-                            disconnect = vm::disconnect,
-                            ping = vm::pingNow,
-                            stopAll = vm::stopAll,
-                            dismissError = vm::clearError,
-                            editNickname = { editingNickname = true },
-                        ),
-                        update = update.takeIf { vm.updatesEnabled },
-                        updateActions = UpdateActions(
-                            check = vm::checkForUpdates,
-                            download = vm::downloadUpdate,
-                            install = vm::installUpdate,
-                        ),
+                        saved = saved,
+                        onEditNickname = { editingNickname = true },
+                        onScan = { screen = Screen.SCAN },
+                        onRadar = { whenReady { vm.startRadar(); screen = Screen.RADAR } },
+                        onCreate = { name, inviteOnly -> whenReady { vm.createGroup(name, inviteOnly) } },
+                        onRejoin = { id -> whenReady { vm.rejoin(id) } },
+                        onHost = { id -> whenReady { vm.hostSaved(id) } },
+                        onForget = vm::forget,
+                        footer = {
+                            if (vm.updatesEnabled) {
+                                UpdateCard(update, UpdateActions(vm::checkForUpdates, vm::downloadUpdate, vm::installUpdate))
+                                VersionFooter(BuildConfig.VERSION_NAME, update, vm::checkForUpdates)
+                            }
+                        },
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun Banner(text: String, fixLabel: String?, onFix: () -> Unit, onDismiss: () -> Unit) {
+    Card(Modifier.fillMaxWidth().padding(bottom = 8.dp).testTag("banner")) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            if (fixLabel != null) TextButton(onClick = onFix) { Text(fixLabel) }
+            TextButton(onClick = onDismiss) { Text("OK") }
         }
     }
 }
@@ -111,7 +166,7 @@ fun NicknameScreen(initial: String, onSave: (String) -> Unit) {
     val valid = Nickname.normalize(text) != null
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Text("Walkie", style = MaterialTheme.typography.headlineLarge)
-        Text("Pick a name others will see. No account needed.")
+        Text("Open. Connect. Talk. Pick a name others will see — no account, no internet.")
         OutlinedTextField(
             value = text,
             onValueChange = { text = it.take(Nickname.MAX_LENGTH + 8) },
@@ -129,169 +184,197 @@ fun NicknameScreen(initial: String, onSave: (String) -> Unit) {
     }
 }
 
-data class ConnectActions(
-    val host: () -> Unit = {},
-    val find: () -> Unit = {},
-    val connect: (String) -> Unit = {},
-    val confirm: (String) -> Unit = {},
-    val reject: (String) -> Unit = {},
-    val disconnect: (String) -> Unit = {},
-    val ping: () -> Unit = {},
-    val stopAll: () -> Unit = {},
-    val dismissError: () -> Unit = {},
-    val fixSetup: () -> Unit = {},
-    val editNickname: () -> Unit = {},
-)
-
 @Composable
-fun ConnectScreen(
+fun HomeScreen(
     nickname: String,
-    shortId: String,
-    state: LinkState,
-    actions: ConnectActions = ConnectActions(),
-    showDiagnostics: Boolean = BuildConfig.DEBUG,
-    /** null = updater disabled. */
-    update: UpdateState? = null,
-    updateActions: UpdateActions = UpdateActions(),
+    saved: List<SavedGroup>,
+    onEditNickname: () -> Unit,
+    onScan: () -> Unit,
+    onRadar: () -> Unit,
+    onCreate: (String, Boolean) -> Unit,
+    onRejoin: (String) -> Unit,
+    onHost: (String) -> Unit,
+    onForget: (String) -> Unit,
+    footer: @Composable () -> Unit = {},
 ) {
-    val idle = !state.advertising && !state.discovering && state.peers.isEmpty()
-
-    state.peers.firstOrNull { it.phase == PeerPhase.CONFIRM_CODE }?.let { ConfirmCodeDialog(it, actions) }
-
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(nickname, style = MaterialTheme.typography.headlineSmall)
-                    Text("ID $shortId", style = MaterialTheme.typography.bodySmall)
-                }
-                if (idle) TextButton(onClick = actions.editNickname) { Text("Change") }
+    var creating by remember { mutableStateOf(false) }
+    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Walkie", style = MaterialTheme.typography.headlineLarge)
+                Text("You are $nickname", style = MaterialTheme.typography.bodyMedium)
             }
+            TextButton(onClick = onEditNickname, modifier = Modifier.testTag("edit_nickname")) { Text("Change name") }
         }
-        update?.let { item { UpdateCard(it, updateActions) } }
-        state.lastError?.let { error ->
-            item {
-                Banner(error, onDismiss = actions.dismissError, fixLabel = "Fix".takeIf { state.setupNeeded }, onFix = actions.fixSetup)
-            }
+        Button(onClick = onScan, modifier = BigButton.fillMaxWidth().testTag("home_scan")) { Text("Scan QR invite", fontSize = 18.sp) }
+        Button(onClick = onRadar, modifier = BigButton.fillMaxWidth().testTag("home_radar")) {
+            Text("Radar — find groups nearby", fontSize = 18.sp)
         }
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                ToggleButton("Host", "Hosting…", state.advertising, actions.host, Modifier.weight(1f).testTag("host"))
-                ToggleButton("Find", "Finding…", state.discovering, actions.find, Modifier.weight(1f).testTag("find"))
-            }
+        OutlinedButton(onClick = { creating = true }, modifier = BigButton.fillMaxWidth().testTag("home_create")) {
+            Text("Create a group", fontSize = 18.sp)
         }
-        if (state.reconnecting.isNotEmpty()) item {
-            Text("Reconnecting to ${state.reconnecting.joinToString()}…", fontWeight = FontWeight.Bold)
-        }
-        if (state.peers.isNotEmpty()) {
-            item { SectionTitle("Linked") }
-            items(state.peers, key = { "peer-${it.endpointId}" }) { PeerCard(it, actions) }
-        }
-        val connectable = state.nearby.filter { ep -> state.peers.none { it.endpointId == ep.endpointId } }
-        if (state.discovering) {
-            item { SectionTitle("Nearby") }
-            if (connectable.isEmpty()) item { Text("Looking for devices… keep the other phone on Host.") }
-            items(connectable, key = { "ep-${it.endpointId}" }) { NearbyRow(it, actions.connect) }
-        }
-        if (!idle) item {
-            OutlinedButton(onClick = actions.stopAll, modifier = BigButton.fillMaxWidth()) { Text("Stop all") }
-        }
-        if (showDiagnostics) item { DiagnosticsPanel(state) }
-        update?.let { item { VersionFooter(BuildConfig.VERSION_NAME, it, updateActions.check) } }
-    }
-}
-
-@Composable
-private fun ToggleButton(label: String, activeLabel: String, active: Boolean, onClick: () -> Unit, modifier: Modifier) {
-    if (active) {
-        Button(onClick = onClick, modifier = BigButton.then(modifier)) { Text(activeLabel, fontSize = 18.sp) }
-    } else {
-        OutlinedButton(onClick = onClick, modifier = BigButton.then(modifier)) { Text(label, fontSize = 18.sp) }
-    }
-}
-
-@Composable
-private fun PeerCard(peer: Peer, actions: ConnectActions) {
-    Card(Modifier.fillMaxWidth().testTag("peer_card")) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(peer.nickname, style = MaterialTheme.typography.titleLarge)
-            Text(peerStatus(peer), modifier = Modifier.testTag("peer_status"))
-            if (peer.phase == PeerPhase.READY) {
-                Text("Verified ID ${peer.deviceId?.take(8)}  •  RTT ${peer.rttMs?.let { "$it ms" } ?: "—"}")
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (peer.phase == PeerPhase.READY) {
-                    Button(onClick = actions.ping, modifier = BigButton.weight(1f)) { Text("Ping") }
-                }
-                OutlinedButton(onClick = { actions.disconnect(peer.endpointId) }, modifier = BigButton.weight(1f)) {
-                    Text("Disconnect")
+        if (saved.isNotEmpty()) {
+            Text("Your groups", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
+            saved.forEach { g ->
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(g.info.name, style = MaterialTheme.typography.titleMedium)
+                        Text("${g.info.members.size} people · ${g.info.channels.size} channels", style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { onRejoin(g.info.groupId) }, modifier = Modifier.testTag("rejoin_${g.info.groupId.take(6)}")) {
+                                Text("Rejoin")
+                            }
+                            OutlinedButton(onClick = { onHost(g.info.groupId) }) { Text("Host here") }
+                            TextButton(onClick = { onForget(g.info.groupId) }) { Text("Forget") }
+                        }
+                    }
                 }
             }
         }
+        footer()
     }
-}
-
-/** Never says "reachable" unless the verified link is actually exchanging messages. */
-fun peerStatus(peer: Peer): String = when (peer.phase) {
-    PeerPhase.REQUESTING -> "Requesting…"
-    PeerPhase.CONFIRM_CODE -> "Confirm code ${peer.authDigits}"
-    PeerPhase.AWAITING_PEER -> "Waiting for the other phone to confirm…"
-    PeerPhase.HANDSHAKING -> "Verifying identity…"
-    PeerPhase.READY -> if (peer.responsive) "● Reachable" else "○ Not responding"
+    if (creating) CreateGroupDialog(onCreate = { n, i -> creating = false; onCreate(n, i) }, onDismiss = { creating = false })
 }
 
 @Composable
-private fun NearbyRow(ep: NearbyEndpoint, onConnect: (String) -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(ep.nickname, style = MaterialTheme.typography.titleMedium)
-            Text("ID ${ep.shortId} (unverified)", style = MaterialTheme.typography.bodySmall)
-        }
-        Spacer(Modifier.width(8.dp))
-        Button(onClick = { onConnect(ep.endpointId) }, modifier = BigButton.testTag("connect_${ep.shortId}")) {
-            Text("Connect")
-        }
-    }
-}
-
-@Composable
-private fun ConfirmCodeDialog(peer: Peer, actions: ConnectActions) {
+fun CreateGroupDialog(onCreate: (String, Boolean) -> Unit, onDismiss: () -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var inviteOnly by remember { mutableStateOf(false) }
     AlertDialog(
-        onDismissRequest = {},
-        title = { Text("Connect to ${peer.nickname}?") },
+        onDismissRequest = onDismiss,
+        title = { Text("New group") },
         text = {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                Text("Check both phones show the same code:")
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    name, { name = it.take(24) }, label = { Text("Group name") }, singleLine = true,
+                    modifier = Modifier.testTag("group_name"),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Invite only")
+                        Text(
+                            if (inviteOnly) "People need your QR code to join" else "Anyone nearby can join from the radar",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Switch(inviteOnly, { inviteOnly = it }, modifier = Modifier.testTag("invite_only"))
+                }
                 Text(
-                    peer.authDigits.orEmpty(),
-                    fontSize = 40.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(16.dp).testTag("auth_code"),
+                    "Starts with 5 channels (General, Speakers, Technical, Production, Security). You can edit them later.",
+                    style = MaterialTheme.typography.bodySmall,
                 )
             }
         },
         confirmButton = {
-            Button(onClick = { actions.confirm(peer.endpointId) }, modifier = BigButton.testTag("code_match")) {
-                Text("Codes match")
-            }
+            Button(onClick = { onCreate(name, inviteOnly) }, modifier = Modifier.testTag("create_confirm")) { Text("Create") }
         },
-        dismissButton = {
-            TextButton(onClick = { actions.reject(peer.endpointId) }, modifier = BigButton) { Text("Reject") }
-        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
 
 @Composable
-private fun SectionTitle(text: String) =
-    Text(text, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+fun ConnectingScreen(name: String, onCancel: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        RadarSweep(Modifier.size(200.dp))
+        Text("Joining $name…", style = MaterialTheme.typography.titleLarge)
+        Text("Looking for the group and checking identities. Not connected yet.", style = MaterialTheme.typography.bodyMedium)
+        OutlinedButton(onClick = onCancel, modifier = BigButton.fillMaxWidth()) { Text("Cancel") }
+    }
+}
 
 @Composable
-private fun Banner(text: String, onDismiss: (() -> Unit)? = null, fixLabel: String? = null, onFix: () -> Unit = {}) {
-    Card(Modifier.fillMaxWidth()) {
-        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(text, Modifier.weight(1f).testTag("banner"))
-            if (fixLabel != null) Button(onClick = onFix, modifier = Modifier.testTag("banner_fix")) { Text(fixLabel) }
-            if (onDismiss != null) TextButton(onClick = onDismiss) { Text("OK") }
+fun RadarScreen(
+    entries: List<RadarEntry>,
+    scanning: Boolean,
+    onJoin: (RadarEntry) -> Unit,
+    onScan: () -> Unit,
+    onBack: () -> Unit,
+) {
+    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Radar", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
+            TextButton(onClick = onBack) { Text("Done") }
+        }
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            RadarSweep(Modifier.size(180.dp), active = scanning)
+        }
+        Text(
+            if (entries.isEmpty()) "Searching for groups nearby… Distance and direction aren't measured, so they aren't shown."
+            else "${entries.size} group(s) heard by this phone's radios. Distance isn't measured.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        entries.forEach { e ->
+            Card(Modifier.fillMaxWidth().testTag("radar_${e.groupPrefix}")) {
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(e.name, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            when {
+                                e.known -> "You're a member · host advertising"
+                                e.open -> "Open · anyone can join · host advertising"
+                                else -> "Invite only · needs a QR code"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    if (e.open || e.known) {
+                        Button(onClick = { onJoin(e) }, modifier = Modifier.heightIn(min = 48.dp)) { Text(if (e.known) "Rejoin" else "Join") }
+                    } else {
+                        OutlinedButton(onClick = onScan, modifier = Modifier.heightIn(min = 48.dp)) { Text("Scan QR") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RadarSweep(modifier: Modifier = Modifier, active: Boolean = true) {
+    val transition = rememberInfiniteTransition(label = "sweep")
+    val angle by transition.animateFloat(
+        0f, 360f, infiniteRepeatable(tween(2_400, easing = LinearEasing), RepeatMode.Restart), label = "angle",
+    )
+    val ring = MaterialTheme.colorScheme.outline
+    Canvas(modifier) {
+        val r = size.minDimension / 2
+        listOf(1f, 0.66f, 0.33f).forEach { drawCircle(ring, r * it, style = Stroke(2f)) }
+        if (active) {
+            val rad = Math.toRadians(angle.toDouble())
+            drawLine(Accent, center, center + Offset((r * cos(rad)).toFloat(), (r * sin(rad)).toFloat()), 6f)
+        }
+        drawCircle(Accent, 8f)
+    }
+}
+
+@Composable
+fun ScanScreen(onInvite: (InviteCode) -> Unit, onBack: () -> Unit) {
+    var error by remember { mutableStateOf<String?>(null) }
+    var attempt by remember { mutableIntStateOf(0) }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Scan invite", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
+            TextButton(onClick = onBack) { Text("Cancel") }
+        }
+        Text("Point the camera at the QR code on a group member's phone. Works offline.")
+        val err = error
+        if (err != null) {
+            Text(err, color = MaterialTheme.colorScheme.error)
+            Button(onClick = { error = null; attempt++ }) { Text("Try again") }
+        } else {
+            key(attempt) {
+                QrScanner(onResult = { text ->
+                    val code = InviteCode.parse(text)
+                    when {
+                        code == null -> error = "That's not a Walkie invitation."
+                        System.currentTimeMillis() > code.expiresAt -> error = "That invite has expired. Ask for a fresh one."
+                        else -> onInvite(code)
+                    }
+                })
+            }
         }
     }
 }

@@ -1,14 +1,12 @@
 package app.walkie.link
 
-import android.util.Log
 import app.walkie.identity.IdentityCrypto
 import app.walkie.identity.IdentitySigner
-import app.walkie.identity.Nickname
 import app.walkie.transport.Transport
 import app.walkie.transport.TransportEvent
 import app.walkie.transport.TransportException
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,11 +17,11 @@ import kotlinx.coroutines.launch
 import java.security.SecureRandom
 
 /**
- * Offline point-to-point link PoC: discovery, user-confirmed pairing, signed identity
- * handshake, heartbeat/latency and automatic reconnection to previously verified peers.
+ * Secure link layer over any [Transport]: accepts/initiates connections, runs a mutual
+ * signed handshake bound to the transport's auth token, keeps heartbeats, and carries
+ * opaque application messages between authenticated peers only.
  *
- * Threading: all state is confined to [scope], which MUST be single-threaded
- * (Dispatchers.Main in the app, a test dispatcher in unit tests).
+ * Confinement: every method must be called on [scope]'s single thread.
  */
 class LinkManager(
     private val transport: Transport,
@@ -32,37 +30,32 @@ class LinkManager(
     private val scope: CoroutineScope,
     private val clock: () -> Long,
     private val config: LinkConfig = LinkConfig(),
-    private val nonceSource: () -> ByteArray = { ByteArray(WireCodec.NONCE_BYTES).also { secureRandom.nextBytes(it) } },
 ) {
     val localDeviceId: String = IdentityCrypto.deviceIdOf(identity.publicKey)
-    private val localShortId = IdentityCrypto.shortIdOf(localDeviceId)
+    var listener: LinkListener = object : LinkListener {}
 
     private val _state = MutableStateFlow(LinkState())
     val state: StateFlow<LinkState> = _state.asStateFlow()
 
-    private class Session(val endpointId: String, val outgoing: Boolean, var expectedDeviceId: String?) {
-        var localNonce: ByteArray? = null
+    private val random = SecureRandom()
+    private val sessions = mutableMapOf<String, Session>()
+    private var heartbeat: Job? = null
+
+    private class Session(val endpointId: String, val outgoing: Boolean, val authToken: ByteArray, val startedAt: Long) {
+        var connected = false
+        val myNonce = ByteArray(WireCodec.NONCE_BYTES)
         var peerHello: WireMessage.Hello? = null
-        var peerDeviceId: String? = null
-        var peerNickname: String? = null
-        var authSent = false
-        var handshakeStartedAt = 0L
-        var lastHeardAt = 0L
-        var nextPingSeq = 0
-        var lastPeerPingSeq = -1
+        var peer: LinkPeer? = null
+        var lastHeard = 0L
+        var pingSeq = 0
+        var lastPongSeq = 0
+        var gaps = 0
+        var rttMs: Long? = null
     }
 
-    private class ReconnectTarget(val deviceId: String, val nickname: String, var attempts: Int, var nextAttemptAt: Long)
-
-    private val sessions = mutableMapOf<String, Session>()
-
-    /** shortId -> verified full deviceId, for peers verified during this app session (memory only). */
-    private val trusted = mutableMapOf<String, String>()
-    private val reconnect = mutableMapOf<String, ReconnectTarget>()
-
     init {
-        scope.launch { transport.events.collect { handle(it) } }
-        scope.launch {
+        scope.launch { transport.events.collect(::onEvent) }
+        heartbeat = scope.launch {
             while (isActive) {
                 delay(config.heartbeatMs)
                 tick()
@@ -70,424 +63,211 @@ class LinkManager(
         }
     }
 
-    // ---------------------------------------------------------------- commands
+    val readyPeers: List<LinkPeer> get() = sessions.values.mapNotNull { it.peer }
 
-    fun startHosting() = scope.launch {
-        if (_state.value.advertising) return@launch
-        startRadio("Can't host", { transport.startAdvertising(localName()) }) {
-            _state.update { it.copy(advertising = true) }
-            log("Hosting as ${localNickname()} ($localShortId)")
+    // ---- radio control -------------------------------------------------------------
+
+    /** @return null on success, or a user-facing error. */
+    suspend fun startAdvertising(name: String): TransportException? = radio("Host") {
+        transport.startAdvertising(name)
+    }.also { if (it == null) _state.update { s -> s.copy(advertising = true) } }
+
+    suspend fun startDiscovery(): TransportException? = radio("Search") {
+        transport.startDiscovery()
+    }.also { if (it == null) _state.update { s -> s.copy(discovering = true) } }
+
+    fun stopAdvertising() {
+        transport.stopAdvertising()
+        _state.update { it.copy(advertising = false) }
+    }
+
+    fun stopDiscovery() {
+        transport.stopDiscovery()
+        _state.update { it.copy(discovering = false) }
+    }
+
+    private suspend fun radio(what: String, block: suspend () -> Unit): TransportException? = try {
+        block()
+        null
+    } catch (e: Exception) {
+        val te = e as? TransportException ?: TransportException(TransportException.Reason.OTHER, e.message ?: "error", e)
+        if (te.reason == TransportException.Reason.ALREADY_ACTIVE) null
+        else {
+            log("$what failed: ${te.message}")
+            _state.update { it.copy(lastError = te.message) }
+            te
         }
     }
 
-    fun stopHosting() = scope.launch {
-        transport.stopAdvertising()
-        _state.update { it.copy(advertising = false) }
-        log("Stopped hosting")
+    fun clearError() = _state.update { it.copy(lastError = null) }
+
+    // ---- connections ---------------------------------------------------------------
+
+    fun connect(endpointId: String) {
+        if (sessions.containsKey(endpointId)) return
+        log("Connecting to $endpointId")
+        scope.launch {
+            try {
+                transport.requestConnection(localNickname(), endpointId)
+            } catch (e: Exception) {
+                sessions.remove(endpointId)
+                publish()
+                listener.onConnectFailed(endpointId, (e as? TransportException)?.message ?: "Couldn't reach that phone")
+            }
+        }
     }
 
-    fun startFinding() = scope.launch { ensureDiscovery() }
-
-    fun stopFinding() = scope.launch {
-        transport.stopDiscovery()
-        reconnect.clear()
-        _state.update { it.copy(discovering = false, nearby = emptyList(), reconnecting = emptyList()) }
-        log("Stopped finding")
-    }
-
-    fun connect(endpointId: String) = scope.launch {
-        val ep = _state.value.nearby.firstOrNull { it.endpointId == endpointId } ?: return@launch
-        if (sessions.containsKey(endpointId)) return@launch
-        requestConnection(ep, trusted[ep.shortId])
-    }
-
-    /** User confirmed the authentication code matches on both devices. */
-    fun confirm(endpointId: String) = scope.launch {
-        if (peer(endpointId)?.phase == PeerPhase.CONFIRM_CODE) accept(endpointId)
-    }
-
-    fun reject(endpointId: String) = scope.launch {
-        runCatchingTransport("Reject failed") { transport.rejectConnection(endpointId) }
-        dropPeer(endpointId, allowReconnect = false)
-        log("Rejected $endpointId")
-    }
-
-    fun disconnect(endpointId: String) = scope.launch {
+    fun disconnect(endpointId: String) {
         transport.disconnect(endpointId)
-        dropPeer(endpointId, allowReconnect = false)
-        log("Disconnected $endpointId")
+        drop(endpointId, "disconnected")
     }
 
-    fun pingNow() = scope.launch {
-        sessions.values.toList().filter { peer(it.endpointId)?.phase == PeerPhase.READY }.forEach { sendPing(it) }
-    }
-
-    fun stopAll() = scope.launch {
+    fun stopAll() {
         transport.stopAll()
-        sessions.clear()
-        reconnect.clear()
-        _state.update { LinkState(reconnectAttempts = it.reconnectAttempts, log = it.log) }
-        log("Stopped everything")
+        sessions.keys.toList().forEach { drop(it, "stopped") }
+        _state.update { it.copy(advertising = false, discovering = false) }
     }
 
-    fun clearError() = _state.update { it.copy(lastError = null, setupNeeded = false) }
+    fun send(peer: LinkPeer, payload: ByteArray) = send(peer.endpointId, WireMessage.App(payload))
 
-    // ---------------------------------------------------------------- transport events
+    // ---- events --------------------------------------------------------------------
 
-    private suspend fun handle(event: TransportEvent) {
+    private fun onEvent(event: TransportEvent) {
         when (event) {
-            is TransportEvent.EndpointFound -> {
-                val name = EndpointName.decode(event.name)
-                if (name == null || name.shortId == localShortId) return
-                val ep = NearbyEndpoint(event.endpointId, name.shortId, name.nickname)
-                _state.update { s -> s.copy(nearby = s.nearby.filterNot { it.endpointId == ep.endpointId } + ep) }
-                log("Found ${ep.nickname} (${ep.shortId})")
-                pumpReconnects()
-            }
-
-            is TransportEvent.EndpointLost ->
-                _state.update { s -> s.copy(nearby = s.nearby.filterNot { it.endpointId == event.endpointId }) }
-
-            is TransportEvent.ConnectionRequested -> onConnectionRequested(event)
-
-            is TransportEvent.Connected -> {
-                val session = sessions.getOrPut(event.endpointId) { Session(event.endpointId, outgoing = false, expectedDeviceId = null) }
-                startHandshake(session)
-            }
-
-            is TransportEvent.ConnectionFailed -> {
-                if (sessions.containsKey(event.endpointId)) {
-                    fail(event.endpointId, "Connection failed: ${event.reason}", notifyTransport = false)
-                }
-            }
-
-            is TransportEvent.Disconnected -> {
-                if (sessions.containsKey(event.endpointId)) {
-                    log("Lost ${peer(event.endpointId)?.nickname ?: event.endpointId}")
-                    dropPeer(event.endpointId, allowReconnect = true)
-                }
-            }
-
+            is TransportEvent.EndpointFound -> listener.onEndpointFound(event.endpointId, event.name)
+            is TransportEvent.EndpointLost -> listener.onEndpointLost(event.endpointId)
+            is TransportEvent.ConnectionRequested -> onRequested(event)
+            is TransportEvent.Connected -> onConnected(event.endpointId)
+            is TransportEvent.ConnectionFailed -> drop(event.endpointId, "failed: ${event.reason}")
+            is TransportEvent.Disconnected -> drop(event.endpointId, "disconnected")
             is TransportEvent.Received -> onReceived(event.endpointId, event.bytes)
         }
     }
 
-    private suspend fun onConnectionRequested(event: TransportEvent.ConnectionRequested) {
-        val name = EndpointName.decode(event.name)
-        if (name == null) {
-            log("Rejected malformed endpoint name")
-            runCatchingTransport("Reject failed") { transport.rejectConnection(event.endpointId) }
+    private fun onRequested(event: TransportEvent.ConnectionRequested) {
+        if (event.incoming && !_state.value.advertising) {
+            scope.launch { runCatching { transport.rejectConnection(event.endpointId) } }
             return
         }
-        val trustedId = trusted[name.shortId]
-        val session = sessions.getOrPut(event.endpointId) {
-            Session(event.endpointId, outgoing = !event.incoming, expectedDeviceId = trustedId)
-        }
-        if (session.expectedDeviceId == null) session.expectedDeviceId = trustedId
-        upsertPeer(
-            Peer(
-                endpointId = event.endpointId,
-                nickname = name.nickname,
-                phase = PeerPhase.CONFIRM_CODE,
-                outgoing = session.outgoing,
-                authDigits = event.authDigits,
-            )
-        )
-        if (session.expectedDeviceId != null) {
-            // Previously verified this session: accept, the signed handshake re-verifies the full identity.
-            log("Auto-accepting known peer ${name.nickname} (re-verifying identity)")
-            accept(event.endpointId)
-        } else {
-            log("Confirm code ${event.authDigits} with ${name.nickname}")
+        val session = Session(event.endpointId, !event.incoming, event.authToken, clock())
+        random.nextBytes(session.myNonce)
+        sessions[event.endpointId] = session
+        publish()
+        scope.launch {
+            try {
+                transport.acceptConnection(event.endpointId)
+            } catch (e: Exception) {
+                drop(event.endpointId, "accept failed: ${e.message}")
+            }
         }
     }
 
-    // ---------------------------------------------------------------- handshake
-
-    private suspend fun requestConnection(ep: NearbyEndpoint, expectedDeviceId: String?) {
-        val session = Session(ep.endpointId, outgoing = true, expectedDeviceId = expectedDeviceId)
-        sessions[ep.endpointId] = session
-        upsertPeer(Peer(ep.endpointId, ep.nickname, PeerPhase.REQUESTING, outgoing = true))
-        log("Requesting ${ep.nickname}")
-        try {
-            transport.requestConnection(localName(), ep.endpointId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (sessions[ep.endpointId] === session) fail(ep.endpointId, "Connect failed: ${e.message}", notifyTransport = false)
-        }
+    private fun onConnected(endpointId: String) {
+        val session = sessions[endpointId] ?: return transport.disconnect(endpointId)
+        session.connected = true
+        session.lastHeard = clock()
+        send(endpointId, WireMessage.Hello(localNickname(), identity.publicKey, session.myNonce))
     }
 
-    private suspend fun accept(endpointId: String) {
-        updatePeer(endpointId) { it.copy(phase = PeerPhase.AWAITING_PEER) }
-        try {
-            transport.acceptConnection(endpointId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            fail(endpointId, "Accept failed: ${e.message}", notifyTransport = false)
-        }
-    }
-
-    private suspend fun startHandshake(session: Session) {
-        val now = clock()
-        session.localNonce = nonceSource()
-        session.handshakeStartedAt = now
-        session.lastHeardAt = now
-        updatePeer(session.endpointId) { it.copy(phase = PeerPhase.HANDSHAKING, authDigits = null) }
-        send(session.endpointId, WireMessage.Hello(localNickname(), identity.publicKey, session.localNonce!!))
-        if (session.peerHello != null) sendAuth(session)
-    }
-
-    private suspend fun sendAuth(session: Session) {
-        val peerNonce = session.peerHello?.nonce ?: return
-        val ownNonce = session.localNonce ?: return
-        if (session.authSent) return
-        session.authSent = true
-        send(session.endpointId, WireMessage.Auth(identity.sign(authTranscript(verifierNonce = peerNonce, signerNonce = ownNonce))))
-    }
-
-    private suspend fun onReceived(endpointId: String, bytes: ByteArray) {
+    private fun onReceived(endpointId: String, bytes: ByteArray) {
         val session = sessions[endpointId] ?: return
         val message = try {
             WireCodec.decode(bytes)
         } catch (e: WireException) {
-            fail(endpointId, "Protocol error: ${e.message}")
+            log("Bad frame from $endpointId: ${e.message}")
             return
         }
-        session.lastHeardAt = clock()
-        val ready = peer(endpointId)?.phase == PeerPhase.READY
-
+        session.lastHeard = clock()
         when (message) {
             is WireMessage.Hello -> {
-                if (session.peerHello != null) return fail(endpointId, "Duplicate hello")
-                val peerId = IdentityCrypto.deviceIdOf(message.publicKey)
-                if (peerId == localDeviceId) return fail(endpointId, "Connected to self")
-                val nick = Nickname.normalize(message.nickname) ?: return fail(endpointId, "Invalid peer nickname")
-                val expected = session.expectedDeviceId
-                if (expected != null && expected != peerId) return fail(endpointId, "Identity mismatch for known peer")
+                if (session.peerHello != null) return
                 session.peerHello = message
-                session.peerDeviceId = peerId
-                session.peerNickname = nick
-                sendAuth(session)
+                val signature = identity.sign(transcript(message.nonce, session.myNonce, session.authToken))
+                send(endpointId, WireMessage.Auth(signature))
             }
-
             is WireMessage.Auth -> {
-                val hello = session.peerHello ?: return fail(endpointId, "Auth before hello")
-                val ownNonce = session.localNonce ?: return fail(endpointId, "Auth before handshake")
-                if (ready) return fail(endpointId, "Duplicate auth")
-                val valid = IdentityCrypto.verify(
-                    hello.publicKey,
-                    authTranscript(verifierNonce = ownNonce, signerNonce = hello.nonce),
-                    message.signature,
-                )
-                if (!valid) return fail(endpointId, "Peer identity signature invalid")
-                markReady(session)
-            }
-
-            is WireMessage.Ping -> {
-                if (!ready) return
-                val last = session.lastPeerPingSeq
-                if (last >= 0 && message.seq > last + 1) {
-                    val gap = message.seq - last - 1
-                    updatePeer(endpointId) { it.copy(seqGaps = it.seqGaps + gap) }
+                val hello = session.peerHello ?: return reject(session, "auth before hello")
+                if (session.peer != null) return
+                val ok = IdentityCrypto.verify(hello.publicKey, transcript(session.myNonce, hello.nonce, session.authToken), message.signature)
+                if (!ok) return reject(session, "identity check failed")
+                val deviceId = IdentityCrypto.deviceIdOf(hello.publicKey)
+                if (deviceId == localDeviceId) return reject(session, "connected to self")
+                // A device reconnecting replaces its stale session.
+                sessions.values.firstOrNull { it !== session && it.peer?.deviceId == deviceId }?.let {
+                    transport.disconnect(it.endpointId)
+                    drop(it.endpointId, "replaced")
                 }
-                session.lastPeerPingSeq = maxOf(last, message.seq)
-                send(endpointId, WireMessage.Pong(message.seq, message.sentAtMs))
+                val peer = LinkPeer(endpointId, deviceId, hello.nickname.take(24), session.outgoing)
+                session.peer = peer
+                log("Secure link with ${peer.nickname} (${IdentityCrypto.shortIdOf(deviceId)})")
+                publish()
+                listener.onPeerReady(peer)
             }
-
+            is WireMessage.Ping -> send(endpointId, WireMessage.Pong(message.seq, message.sentAtMs))
             is WireMessage.Pong -> {
-                if (!ready) return
-                val rtt = (clock() - message.sentAtMs).coerceAtLeast(0)
-                updatePeer(endpointId) { it.copy(rttMs = rtt, pongsReceived = it.pongsReceived + 1, responsive = true) }
+                if (message.seq > session.lastPongSeq + 1) session.gaps += message.seq - session.lastPongSeq - 1
+                session.lastPongSeq = maxOf(session.lastPongSeq, message.seq)
+                session.rttMs = clock() - message.sentAtMs
+                publish()
             }
+            is WireMessage.App -> session.peer?.let { listener.onMessage(it, message.payload) }
         }
     }
 
-    private fun markReady(session: Session) {
-        val peerId = session.peerDeviceId ?: return
-        val nick = session.peerNickname ?: return
-        val shortId = IdentityCrypto.shortIdOf(peerId)
-        trusted[shortId] = peerId
-        reconnect.remove(shortId)
-        updatePeer(session.endpointId) {
-            it.copy(phase = PeerPhase.READY, deviceId = peerId, nickname = nick, authDigits = null, responsive = true)
-        }
-        publishReconnecting()
-        log("Verified $nick ($shortId) — link ready")
-        if (session.outgoing && reconnect.isEmpty() && _state.value.discovering) {
-            // Battery: discovery is no longer needed once linked.
-            transport.stopDiscovery()
-            _state.update { it.copy(discovering = false, nearby = emptyList()) }
-            log("Discovery stopped (linked)")
+    private fun reject(session: Session, reason: String) {
+        log("Rejected ${session.endpointId}: $reason")
+        transport.disconnect(session.endpointId)
+        drop(session.endpointId, reason)
+    }
+
+    private fun drop(endpointId: String, reason: String) {
+        val session = sessions.remove(endpointId) ?: return
+        publish()
+        val peer = session.peer
+        if (peer != null) {
+            log("Lost ${peer.nickname}: $reason")
+            listener.onPeerLost(peer)
+        } else {
+            listener.onConnectFailed(endpointId, reason)
         }
     }
 
-    // ---------------------------------------------------------------- heartbeat & recovery
-
-    private suspend fun tick() {
+    private fun tick() {
         val now = clock()
         for (session in sessions.values.toList()) {
-            val peer = peer(session.endpointId) ?: continue
-            when (peer.phase) {
-                PeerPhase.HANDSHAKING -> if (now - session.handshakeStartedAt > config.handshakeTimeoutMs) {
-                    fail(session.endpointId, "Handshake timed out")
+            when {
+                session.peer == null && now - session.startedAt > config.handshakeTimeoutMs -> {
+                    transport.disconnect(session.endpointId); drop(session.endpointId, "handshake timeout")
                 }
-
-                PeerPhase.READY -> {
-                    val responsive = now - session.lastHeardAt <= config.livenessTimeoutMs
-                    if (responsive != peer.responsive) {
-                        updatePeer(session.endpointId) { it.copy(responsive = responsive) }
-                        log(if (responsive) "${peer.nickname} responsive again" else "${peer.nickname} not responding")
-                    }
-                    sendPing(session)
+                session.peer != null && now - session.lastHeard > config.livenessTimeoutMs -> {
+                    transport.disconnect(session.endpointId); drop(session.endpointId, "no response")
                 }
-
-                else -> Unit
-            }
-        }
-        pumpReconnects()
-    }
-
-    private suspend fun sendPing(session: Session) {
-        val seq = session.nextPingSeq++
-        updatePeer(session.endpointId) { it.copy(pingsSent = it.pingsSent + 1) }
-        send(session.endpointId, WireMessage.Ping(seq, clock()))
-    }
-
-    private suspend fun pumpReconnects() {
-        val now = clock()
-        val iterator = reconnect.entries.iterator()
-        val toRequest = mutableListOf<Pair<NearbyEndpoint, String>>()
-        while (iterator.hasNext()) {
-            val (shortId, target) = iterator.next()
-            if (sessions.values.any { it.expectedDeviceId == target.deviceId }) continue
-            if (target.attempts >= config.maxReconnectAttempts) {
-                iterator.remove()
-                setError("Could not reconnect to ${target.nickname}")
-                continue
-            }
-            if (now < target.nextAttemptAt) continue
-            val ep = _state.value.nearby.firstOrNull { it.shortId == shortId } ?: continue
-            target.attempts++
-            target.nextAttemptAt = now + config.reconnectDelayMs
-            _state.update { it.copy(reconnectAttempts = it.reconnectAttempts + 1) }
-            log("Reconnect attempt ${target.attempts}/${config.maxReconnectAttempts} to ${target.nickname}")
-            toRequest += ep to target.deviceId
-        }
-        publishReconnecting()
-        toRequest.forEach { (ep, id) -> requestConnection(ep, id) }
-    }
-
-    private suspend fun ensureDiscovery() {
-        if (_state.value.discovering) return
-        startRadio("Can't search", { transport.startDiscovery() }) {
-            _state.update { it.copy(discovering = true) }
-            log("Finding nearby devices")
-        }
-    }
-
-    /** Starts advertising/discovery; "already running" counts as success, setup problems are flagged. */
-    private suspend fun startRadio(what: String, start: suspend () -> Unit, onStarted: () -> Unit) {
-        try {
-            start()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: TransportException) {
-            if (e.reason != TransportException.Reason.ALREADY_ACTIVE) {
-                setError("$what. ${e.message}")
-                val fixable = e.reason == TransportException.Reason.PERMISSION || e.reason == TransportException.Reason.RADIO
-                _state.update { it.copy(setupNeeded = fixable) }
-                return
-            }
-        } catch (e: Exception) {
-            setError("$what: ${e.message}")
-            return
-        }
-        _state.update { it.copy(lastError = null, setupNeeded = false) }
-        onStarted()
-    }
-
-    // ---------------------------------------------------------------- helpers
-
-    private suspend fun fail(endpointId: String, reason: String, notifyTransport: Boolean = true) {
-        setError(reason)
-        if (notifyTransport) transport.disconnect(endpointId)
-        dropPeer(endpointId, allowReconnect = false)
-    }
-
-    private suspend fun dropPeer(endpointId: String, allowReconnect: Boolean) {
-        val session = sessions.remove(endpointId)
-        val peer = peer(endpointId)
-        _state.update { s -> s.copy(peers = s.peers.filterNot { it.endpointId == endpointId }) }
-        if (session == null || peer == null) return
-
-        val peerId = session.peerDeviceId
-        if (allowReconnect && peer.phase == PeerPhase.READY && session.outgoing && peerId != null) {
-            reconnect[IdentityCrypto.shortIdOf(peerId)] =
-                ReconnectTarget(peerId, peer.nickname, attempts = 0, nextAttemptAt = clock() + config.reconnectDelayMs)
-            publishReconnecting()
-            ensureDiscovery()
-        } else {
-            // A failed reconnect attempt keeps its target; back off before the next one.
-            session.expectedDeviceId?.let { id ->
-                reconnect.values.firstOrNull { it.deviceId == id }?.nextAttemptAt = clock() + config.reconnectDelayMs
+                session.peer != null -> send(session.endpointId, WireMessage.Ping(++session.pingSeq, now))
             }
         }
     }
 
-    private suspend fun send(endpointId: String, message: WireMessage) {
+    private fun send(endpointId: String, message: WireMessage) {
         try {
             transport.send(endpointId, WireCodec.encode(message))
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
-            log("Send to $endpointId failed: ${e.message}")
+            log("Send failed: ${e.message}")
         }
     }
 
-    private suspend fun runCatchingTransport(what: String, block: suspend () -> Unit) {
-        try {
-            block()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            setError("$what: ${e.message}")
-        }
+    private fun publish() = _state.update { s ->
+        s.copy(peers = sessions.values.map {
+            PeerInfo(it.endpointId, it.peer?.nickname ?: it.peerHello?.nickname, it.peer?.deviceId, it.peer != null, it.outgoing, it.rttMs, it.gaps)
+        })
     }
 
-    private fun localName() = EndpointName(localShortId, localNickname()).encode()
-
-    private fun peer(endpointId: String) = _state.value.peers.firstOrNull { it.endpointId == endpointId }
-
-    private fun upsertPeer(peer: Peer) =
-        _state.update { s -> s.copy(peers = s.peers.filterNot { it.endpointId == peer.endpointId } + peer) }
-
-    private fun updatePeer(endpointId: String, transform: (Peer) -> Peer) =
-        _state.update { s -> s.copy(peers = s.peers.map { if (it.endpointId == endpointId) transform(it) else it }) }
-
-    private fun publishReconnecting() =
-        _state.update { it.copy(reconnecting = reconnect.values.map { t -> t.nickname }) }
-
-    private fun setError(message: String) {
-        log("ERROR $message")
-        _state.update { it.copy(lastError = message) }
-    }
-
-    private fun log(message: String) {
-        Log.i(TAG, message)
-        val line = "${clock() / 1000}s $message"
-        _state.update { it.copy(log = (it.log + line).takeLast(MAX_LOG_LINES)) }
-    }
+    fun log(line: String) = _state.update { it.copy(log = (it.log + line).takeLast(40)) }
 
     companion object {
-        private const val TAG = "WT.Link"
-        private const val MAX_LOG_LINES = 40
-        private val secureRandom = SecureRandom()
-        private val AUTH_CONTEXT = "walkie-auth-v1".toByteArray(Charsets.US_ASCII)
+        private val CONTEXT = "walkie-auth-v2".toByteArray()
 
-        /** Signer proves key possession over the verifier's fresh nonce (bound to its own nonce). */
-        internal fun authTranscript(verifierNonce: ByteArray, signerNonce: ByteArray): ByteArray =
-            AUTH_CONTEXT + verifierNonce + signerNonce
+        /** What the signer signs: verifier's nonce, signer's nonce, and the transport channel token. */
+        fun transcript(verifierNonce: ByteArray, signerNonce: ByteArray, authToken: ByteArray): ByteArray =
+            CONTEXT + verifierNonce + signerNonce + authToken
     }
 }

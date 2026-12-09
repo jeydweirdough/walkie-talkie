@@ -22,8 +22,8 @@ interface Transport {
     suspend fun acceptConnection(endpointId: String)
     suspend fun rejectConnection(endpointId: String)
 
-    /** Reliable, ordered delivery of a small control message. */
-    suspend fun send(endpointId: String, bytes: ByteArray)
+    /** Reliable, ordered, fire-and-forget delivery of a small message (< 32 KB). */
+    fun send(endpointId: String, bytes: ByteArray)
     fun disconnect(endpointId: String)
 
     /** Stops advertising, discovery and drops all connections. */
@@ -36,11 +36,14 @@ sealed interface TransportEvent {
     data class EndpointFound(override val endpointId: String, val name: String) : TransportEvent
     data class EndpointLost(override val endpointId: String) : TransportEvent
 
-    /** Both sides must accept. [authDigits] is identical on both devices if no MITM. */
-    data class ConnectionRequested(
+    /**
+     * Both sides must accept. [authToken] is identical on both devices unless someone is
+     * relaying the connection (MITM); the link handshake signs it (channel binding).
+     */
+    class ConnectionRequested(
         override val endpointId: String,
         val name: String,
-        val authDigits: String,
+        val authToken: ByteArray,
         val incoming: Boolean,
     ) : TransportEvent
 
