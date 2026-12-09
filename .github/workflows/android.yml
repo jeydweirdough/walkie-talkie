@@ -1,0 +1,122 @@
+name: Android CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md', '.claude/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cancel a main build mid-release; do cancel superseded PR builds.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test & build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HAS_SIGNING: ${{ secrets.WALKIE_KEYSTORE_BASE64 != '' }}
+    outputs:
+      version_name: ${{ steps.version.outputs.version_name }}
+      version_code: ${{ steps.version.outputs.version_code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history: versioning counts commits
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4 # also validates the wrapper jar
+
+      - name: Compute version
+        id: version
+        run: |
+          bash scripts/version.sh | tee -a "$GITHUB_OUTPUT"
+
+      - name: Unit tests
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest \
+            -Dorg.gradle.jvmargs=-Xmx4g --max-workers=4 \
+            -Pwalkie.versionName=${{ steps.version.outputs.version_name }} \
+            -Pwalkie.versionCode=${{ steps.version.outputs.version_code }}
+
+      - name: Build debug APK + instrumentation test APK
+        run: |
+          ./gradlew assembleDebug assembleDebugAndroidTest \
+            -Dorg.gradle.jvmargs=-Xmx4g --max-workers=4 \
+            -Pwalkie.versionName=${{ steps.version.outputs.version_name }} \
+            -Pwalkie.versionCode=${{ steps.version.outputs.version_code }}
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk \
+             "dist/walkie-${{ steps.version.outputs.version_name }}-debug.apk"
+
+      - name: Build signed release APK (only if signing secrets are configured)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.WALKIE_KEYSTORE_BASE64 }}
+          WALKIE_KEYSTORE_PASSWORD: ${{ secrets.WALKIE_KEYSTORE_PASSWORD }}
+          WALKIE_KEY_ALIAS: ${{ secrets.WALKIE_KEY_ALIAS }}
+          WALKIE_KEY_PASSWORD: ${{ secrets.WALKIE_KEY_PASSWORD }}
+        if: env.HAS_SIGNING == 'true' && github.event_name != 'pull_request'
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          export WALKIE_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          ./gradlew assembleRelease \
+            -Dorg.gradle.jvmargs=-Xmx4g --max-workers=4 \
+            -Pwalkie.versionName=${{ steps.version.outputs.version_name }} \
+            -Pwalkie.versionCode=${{ steps.version.outputs.version_code }}
+          cp app/build/outputs/apk/release/app-release.apk \
+             "dist/walkie-${{ steps.version.outputs.version_name }}-release.apk"
+          rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: app/build/reports/tests/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: walkie-${{ steps.version.outputs.version_name }}
+          path: dist/*.apk
+          if-no-files-found: error
+
+  release:
+    name: Tag & GitHub Release
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: v${{ needs.build.outputs.version_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: walkie-${{ needs.build.outputs.version_name }}
+          path: dist
+
+      - name: Create release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists (re-run?) — skipping."
+            exit 0
+          fi
+          gh release create "$TAG" dist/*.apk \
+            --target "$GITHUB_SHA" \
+            --title "Walkie $TAG (build ${{ needs.build.outputs.version_code }})" \
+            --generate-notes \
+            --prerelease

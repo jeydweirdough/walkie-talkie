@@ -94,6 +94,40 @@ $ADB -s <serial> logcat -s WT.Link WT.Nearby      # live link log
 $ADB -s <serial> shell am instrument -w app.walkie.debug.test/androidx.test.runner.AndroidJUnitRunner  # Compose UI tests (after installing both APKs)
 ```
 
+## CI, versioning & releases
+
+`.github/workflows/android.yml` (GitHub Actions):
+
+| Trigger | What runs |
+|---|---|
+| Pull request → `main` | unit tests, debug APK + test APK build, APK uploaded as a workflow artifact |
+| Push to `main` (non-docs) | same as above, then the commit is **tagged `vX.Y.Z`** and a **GitHub Release** is published with the APK(s) |
+| Manual (`workflow_dispatch`) | build only (no release unless run on `main` by a push) |
+
+**Automatic versioning** (`scripts/version.sh`, from git history, so it's reproducible):
+
+* `MAJOR.MINOR` come from `version.properties`. Bump them by hand for a new release line.
+* `PATCH` is the number of commits since `version.properties` last changed. Bumping MAJOR/MINOR resets it to 0.
+* `versionCode` is the total commit count on `HEAD`, which only goes up on `main`, so Android upgrades work.
+* Local builds without CI properties are `X.Y.0-local` (code 1). Debug diagnostics show the build version.
+
+Example: `minor=1` → pushes produce `v0.1.0`, `v0.1.1`, `v0.1.2`… Change `minor=2` → the next push is `v0.2.0`.
+
+Releases are marked **pre-release** until the physical-device gate passes.
+
+**Optional signed release APK:** add these repository secrets and CI also attaches
+`walkie-X.Y.Z-release.apk`. Without them, only the debug APK is published.
+
+| Secret | Value |
+|---|---|
+| `WALKIE_KEYSTORE_BASE64` | `base64 -w0 release.jks` |
+| `WALKIE_KEYSTORE_PASSWORD` | keystore password |
+| `WALKIE_KEY_ALIAS` | key alias |
+| `WALKIE_KEY_PASSWORD` | key password |
+
+> Each CI run signs the debug APK with a fresh debug key, so installing a newer *debug* release over an
+> older one needs an uninstall first. Signed release APKs upgrade in place.
+
 ## Automated tests
 
 | Suite | What it covers | Kind |

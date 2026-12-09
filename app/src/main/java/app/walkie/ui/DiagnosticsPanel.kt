@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import app.walkie.BuildConfig
 import app.walkie.link.LinkState
 import app.walkie.link.PeerPhase
 import kotlinx.coroutines.delay
@@ -50,6 +51,7 @@ fun DiagnosticsPanel(state: LinkState) {
             if (!expanded) return@Column
             val ready = state.peers.filter { it.phase == PeerPhase.READY }
             val lines = buildList {
+                add("build: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) ${BuildConfig.BUILD_TYPE}")
                 add("connection: " + connectionSummary(state))
                 add("reachable peers: ${state.peers.count { it.reachable }} / linked ${ready.size}")
                 ready.forEach {

@@ -1,8 +1,20 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
+
+// Version: base MAJOR.MINOR from version.properties; CI passes the computed values
+// (scripts/version.sh) as -Pwalkie.versionName / -Pwalkie.versionCode.
+val versionProps = Properties().apply { rootProject.file("version.properties").inputStream().use { load(it) } }
+val baseVersion = "${versionProps.getProperty("major")}.${versionProps.getProperty("minor")}"
+val appVersionName = providers.gradleProperty("walkie.versionName").orNull ?: "$baseVersion.0-local"
+val appVersionCode = providers.gradleProperty("walkie.versionCode").orNull?.toInt() ?: 1
+
+// Release signing only when CI (or you) provide a keystore via env vars. Never commit keystores.
+val releaseKeystore: String? = System.getenv("WALKIE_KEYSTORE_PATH")
 
 android {
     namespace = "app.walkie"
@@ -12,9 +24,20 @@ android {
         applicationId = "app.walkie"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-poc"
+        versionCode = appVersionCode
+        versionName = appVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("WALKIE_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("WALKIE_KEY_ALIAS")
+                keyPassword = System.getenv("WALKIE_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
@@ -22,6 +45,7 @@ android {
             applicationIdSuffix = ".debug"
         }
         release {
+            signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
