@@ -23,6 +23,9 @@ jobs:
     timeout-minutes: 30
     env:
       HAS_SIGNING: ${{ secrets.WALKIE_KEYSTORE_BASE64 != '' }}
+      WALKIE_KEYSTORE_PASSWORD: ${{ secrets.WALKIE_KEYSTORE_PASSWORD }}
+      WALKIE_KEY_ALIAS: ${{ secrets.WALKIE_KEY_ALIAS }}
+      WALKIE_KEY_PASSWORD: ${{ secrets.WALKIE_KEY_PASSWORD }}
     outputs:
       version_name: ${{ steps.version.outputs.version_name }}
       version_code: ${{ steps.version.outputs.version_code }}
@@ -42,42 +45,32 @@ jobs:
         id: version
         run: |
           bash scripts/version.sh | tee -a "$GITHUB_OUTPUT"
+          source <(bash scripts/version.sh)
+          echo "GRADLE_ARGS=-Dorg.gradle.jvmargs=-Xmx4g --max-workers=4 -Pwalkie.versionName=$version_name -Pwalkie.versionCode=$version_code -Pwalkie.updateRepo=${{ github.repository }}" >> "$GITHUB_ENV"
+
+      - name: Load stable signing key
+        if: env.HAS_SIGNING == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.WALKIE_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/walkie.jks"
+          echo "WALKIE_KEYSTORE_PATH=$RUNNER_TEMP/walkie.jks" >> "$GITHUB_ENV"
+
+      - name: Warn if unsigned
+        if: env.HAS_SIGNING != 'true'
+        run: echo "::warning::WALKIE_KEYSTORE_* secrets missing - APK uses a throwaway debug key, so in-app updates to it will fail."
 
       - name: Unit tests
         run: |
           chmod +x gradlew
-          ./gradlew testDebugUnitTest \
-            -Dorg.gradle.jvmargs=-Xmx4g --max-workers=4 \
-            -Pwalkie.versionName=${{ steps.version.outputs.version_name }} \
-            -Pwalkie.versionCode=${{ steps.version.outputs.version_code }}
+          ./gradlew testDebugUnitTest $GRADLE_ARGS
 
-      - name: Build debug APK + instrumentation test APK
+      - name: Build APK + instrumentation test APK
         run: |
-          ./gradlew assembleDebug assembleDebugAndroidTest \
-            -Dorg.gradle.jvmargs=-Xmx4g --max-workers=4 \
-            -Pwalkie.versionName=${{ steps.version.outputs.version_name }} \
-            -Pwalkie.versionCode=${{ steps.version.outputs.version_code }}
+          ./gradlew assembleDebug assembleDebugAndroidTest $GRADLE_ARGS
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk \
-             "dist/walkie-${{ steps.version.outputs.version_name }}-debug.apk"
-
-      - name: Build signed release APK (only if signing secrets are configured)
-        env:
-          KEYSTORE_BASE64: ${{ secrets.WALKIE_KEYSTORE_BASE64 }}
-          WALKIE_KEYSTORE_PASSWORD: ${{ secrets.WALKIE_KEYSTORE_PASSWORD }}
-          WALKIE_KEY_ALIAS: ${{ secrets.WALKIE_KEY_ALIAS }}
-          WALKIE_KEY_PASSWORD: ${{ secrets.WALKIE_KEY_PASSWORD }}
-        if: env.HAS_SIGNING == 'true' && github.event_name != 'pull_request'
-        run: |
-          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
-          export WALKIE_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
-          ./gradlew assembleRelease \
-            -Dorg.gradle.jvmargs=-Xmx4g --max-workers=4 \
-            -Pwalkie.versionName=${{ steps.version.outputs.version_name }} \
-            -Pwalkie.versionCode=${{ steps.version.outputs.version_code }}
-          cp app/build/outputs/apk/release/app-release.apk \
-             "dist/walkie-${{ steps.version.outputs.version_name }}-release.apk"
-          rm -f "$RUNNER_TEMP/release.jks"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/walkie-${{ steps.version.outputs.version_name }}.apk"
+          rm -f "$RUNNER_TEMP/walkie.jks"
 
       - name: Upload test reports
         if: failure()

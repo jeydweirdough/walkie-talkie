@@ -6,6 +6,7 @@ import app.walkie.identity.IdentitySigner
 import app.walkie.identity.Nickname
 import app.walkie.transport.Transport
 import app.walkie.transport.TransportEvent
+import app.walkie.transport.TransportException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -73,8 +74,7 @@ class LinkManager(
 
     fun startHosting() = scope.launch {
         if (_state.value.advertising) return@launch
-        runCatchingTransport("Can't host") {
-            transport.startAdvertising(localName())
+        startRadio("Can't host", { transport.startAdvertising(localName()) }) {
             _state.update { it.copy(advertising = true) }
             log("Hosting as ${localNickname()} ($localShortId)")
         }
@@ -130,7 +130,7 @@ class LinkManager(
         log("Stopped everything")
     }
 
-    fun clearError() = _state.update { it.copy(lastError = null) }
+    fun clearError() = _state.update { it.copy(lastError = null, setupNeeded = false) }
 
     // ---------------------------------------------------------------- transport events
 
@@ -381,11 +381,31 @@ class LinkManager(
 
     private suspend fun ensureDiscovery() {
         if (_state.value.discovering) return
-        runCatchingTransport("Can't search") {
-            transport.startDiscovery()
+        startRadio("Can't search", { transport.startDiscovery() }) {
             _state.update { it.copy(discovering = true) }
             log("Finding nearby devices")
         }
+    }
+
+    /** Starts advertising/discovery; "already running" counts as success, setup problems are flagged. */
+    private suspend fun startRadio(what: String, start: suspend () -> Unit, onStarted: () -> Unit) {
+        try {
+            start()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: TransportException) {
+            if (e.reason != TransportException.Reason.ALREADY_ACTIVE) {
+                setError("$what. ${e.message}")
+                val fixable = e.reason == TransportException.Reason.PERMISSION || e.reason == TransportException.Reason.RADIO
+                _state.update { it.copy(setupNeeded = fixable) }
+                return
+            }
+        } catch (e: Exception) {
+            setError("$what: ${e.message}")
+            return
+        }
+        _state.update { it.copy(lastError = null, setupNeeded = false) }
+        onStarted()
     }
 
     // ---------------------------------------------------------------- helpers

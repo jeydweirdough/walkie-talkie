@@ -115,18 +115,53 @@ Example: `minor=1` → pushes produce `v0.1.0`, `v0.1.1`, `v0.1.2`… Change `mi
 
 Releases are marked **pre-release** until the physical-device gate passes.
 
-**Optional signed release APK:** add these repository secrets and CI also attaches
-`walkie-X.Y.Z-release.apk`. Without them, only the debug APK is published.
+**Stable signing key (required for updates).** CI signs every published `walkie-X.Y.Z.apk` with one
+stable key held in these repository secrets. Android only installs an update when it's signed with
+the same key as the installed app.
 
 | Secret | Value |
 |---|---|
-| `WALKIE_KEYSTORE_BASE64` | `base64 -w0 release.jks` |
+| `WALKIE_KEYSTORE_BASE64` | `base64 -w0 walkie.jks` |
 | `WALKIE_KEYSTORE_PASSWORD` | keystore password |
-| `WALKIE_KEY_ALIAS` | key alias |
+| `WALKIE_KEY_ALIAS` | key alias (`walkie`) |
 | `WALKIE_KEY_PASSWORD` | key password |
 
-> Each CI run signs the debug APK with a fresh debug key, so installing a newer *debug* release over an
-> older one needs an uninstall first. Signed release APKs upgrade in place.
+> ⚠️ **Back up the keystore.** If it's lost, no installed copy can ever be updated again, and every
+> user has to uninstall and reinstall. Never commit it.
+> Local `./gradlew assembleDebug` builds use your machine's debug key, so they can't be installed over
+> a CI build (or the other way round) without uninstalling first.
+
+## In-app updates
+
+The app checks GitHub Releases (`BuildConfig.UPDATE_REPO`, default `jeydweirdough/walkie-talkie`)
+**only when the phone happens to have a working internet connection**. Offline, it skips the check
+silently, and walkie-talkie features never depend on it.
+
+1. On launch: quiet check. If a newer release exists, the APK downloads automatically on Wi-Fi or
+   another unmetered network. On mobile data the app shows a **Download** button instead.
+2. Verification: the APK must be our package, have a higher `versionCode`, and match its size and
+   SHA-256 (when GitHub provides one). Android then enforces the same signing key.
+3. **Install** is one tap, because installing restarts the app and would drop an active link mid-event.
+   * The first time, Android asks you to allow "Install unknown apps" for Walkie, plus an
+     "Update this app?" confirmation.
+   * Android 12+: after Walkie has installed itself once, later updates apply without the system prompt.
+4. A "Check for updates" button sits at the bottom of the main screen.
+
+To disable the updater for a build, pass `-Pwalkie.updateRepo=` (blank).
+
+## Device setup checklist
+
+Before Host/Find, the app checks that the phone is ready and shows one-tap fixes:
+
+| Item | Why | Required |
+|---|---|---|
+| Nearby permissions (Location + Nearby devices / Bluetooth) | Nearby Connections checks location on **every** Android version, including 13+ | ✅ |
+| Bluetooth on | Discovery and the base link | ✅ |
+| Location on | Android only returns Bluetooth scan results while Location is on | ✅ |
+| Wi-Fi on | Faster, longer-range link (no network needed) | Recommended |
+
+Nearby errors are translated into actions. For example, `STATUS_RADIO_ERROR` becomes "Turn Bluetooth
+and Wi-Fi on, or toggle them". Permission and radio errors show a **Fix** button that reopens the checklist.
 
 ## Automated tests
 
@@ -181,6 +216,7 @@ don't exist yet.
 
 ## Known limitations of this PoC
 
+* The app declares `INTERNET`, used only by the optional updater. Communication stays fully offline.
 * The screen is kept on while the app is open. There is no foreground service yet (Phase 8), so the
   link can drop in the background.
 * Trust for auto-reconnect lasts only for the current app session and is not persisted.

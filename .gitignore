@@ -9,3 +9,4 @@ captures/
 
 # Local Claude Code tool data — never commit
 .claude/
+build-log.txt

@@ -43,6 +43,8 @@ data class LinkState(
     val reconnecting: List<String> = emptyList(),
     val reconnectAttempts: Int = 0,
     val lastError: String? = null,
+    /** The last error was a permission/radio problem the setup checklist can fix. */
+    val setupNeeded: Boolean = false,
     val log: List<String> = emptyList(),
 )
 

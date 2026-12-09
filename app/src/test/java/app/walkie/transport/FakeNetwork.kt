@@ -36,6 +36,9 @@ class FakeTransport(val endpointId: String, private val net: FakeNetwork) : Tran
     internal val accepted = mutableSetOf<String>()
     internal val connected = mutableSetOf<String>()
 
+    /** Thrown by the next startAdvertising/startDiscovery call, then cleared. */
+    var nextStartFailure: Exception? = null
+
     /** Outgoing byte filter: return null to drop, or modified bytes. */
     var outgoingFilter: (ByteArray) -> ByteArray? = { it }
 
@@ -45,13 +48,19 @@ class FakeTransport(val endpointId: String, private val net: FakeNetwork) : Tran
 
     private fun other(id: String) = net.nodes[id] ?: throw IOException("unknown endpoint $id")
 
+    private fun failIfScheduled() {
+        nextStartFailure?.let { nextStartFailure = null; throw it }
+    }
+
     override suspend fun startAdvertising(localName: String) {
+        failIfScheduled()
         advertisingName = localName
         net.nodes.values.filter { it !== this && it.discovering }
             .forEach { it.emit(TransportEvent.EndpointFound(endpointId, localName)) }
     }
 
     override suspend fun startDiscovery() {
+        failIfScheduled()
         discovering = true
         net.nodes.values.filter { it !== this && it.advertisingName != null }
             .forEach { emit(TransportEvent.EndpointFound(it.endpointId, it.advertisingName!!)) }

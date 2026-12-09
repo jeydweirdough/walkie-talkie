@@ -12,9 +12,12 @@ val versionProps = Properties().apply { rootProject.file("version.properties").i
 val baseVersion = "${versionProps.getProperty("major")}.${versionProps.getProperty("minor")}"
 val appVersionName = providers.gradleProperty("walkie.versionName").orNull ?: "$baseVersion.0-local"
 val appVersionCode = providers.gradleProperty("walkie.versionCode").orNull?.toInt() ?: 1
+// GitHub "owner/repo" the in-app updater reads releases from; blank disables it.
+val updateRepo = providers.gradleProperty("walkie.updateRepo").orNull ?: "jeydweirdough/walkie-talkie"
 
-// Release signing only when CI (or you) provide a keystore via env vars. Never commit keystores.
-val releaseKeystore: String? = System.getenv("WALKIE_KEYSTORE_PATH")
+// Stable app signing key, provided by CI (or you) via env vars. Never commit keystores.
+// Every published APK MUST be signed with the same key, or Android refuses in-app updates.
+val stableKeystore: String? = System.getenv("WALKIE_KEYSTORE_PATH")
 
 android {
     namespace = "app.walkie"
@@ -27,12 +30,13 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
     }
 
     signingConfigs {
-        if (releaseKeystore != null) {
-            create("release") {
-                storeFile = file(releaseKeystore)
+        if (stableKeystore != null) {
+            create("stable") {
+                storeFile = file(stableKeystore)
                 storePassword = System.getenv("WALKIE_KEYSTORE_PASSWORD")
                 keyAlias = System.getenv("WALKIE_KEY_ALIAS")
                 keyPassword = System.getenv("WALKIE_KEY_PASSWORD")
@@ -43,9 +47,11 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
+            // CI-published builds use the stable key; local builds keep the per-machine debug key.
+            signingConfigs.findByName("stable")?.let { signingConfig = it }
         }
         release {
-            signingConfig = signingConfigs.findByName("release")
+            signingConfig = signingConfigs.findByName("stable")
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
@@ -82,6 +88,7 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.json) // real org.json for JVM tests (Android's is a stub there)
 
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)

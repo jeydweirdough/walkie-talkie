@@ -12,6 +12,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val profile = graph.profile.state
     val link = graph.link.state
     val localDeviceId: String = graph.link.localDeviceId
+    val update = graph.updates.state
+    val updatesEnabled = graph.updates.enabled
+
+    init {
+        // Quiet, best-effort check: does nothing when offline (the normal case for this app).
+        graph.updates.check(automatic = true)
+    }
+
+    fun checkForUpdates() = graph.updates.check(automatic = false)
+    fun downloadUpdate() = graph.updates.download()
+    fun installUpdate() = graph.updates.install()
 
     fun saveNickname(input: String) = viewModelScope.launch { graph.profile.setNickname(input) }
 

@@ -5,6 +5,7 @@ import app.walkie.identity.SoftwareSigner
 import app.walkie.transport.FakeNetwork
 import app.walkie.transport.FakeTransport
 import app.walkie.transport.TransportEvent
+import app.walkie.transport.TransportException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -209,5 +210,40 @@ class LinkManagerTest {
         assertTrue(a.state.peers.isEmpty())
         assertTrue(b.state.peers.isEmpty() || b.state.reconnecting.isNotEmpty())
         assertNull(a.transport.advertisingName)
+    }
+
+    @Test fun alreadyRunningCountsAsStarted() = runTest {
+        val a = node("A", "Ana")
+        a.transport.nextStartFailure = TransportException(TransportException.Reason.ALREADY_ACTIVE, "Already running")
+        a.manager.startHosting(); runCurrent()
+        assertTrue(a.state.advertising)
+        assertNull(a.state.lastError)
+    }
+
+    @Test fun radioErrorIsReportedAsFixableSetupProblem() = runTest {
+        val a = node("A", "Ana")
+        a.transport.nextStartFailure = TransportException(TransportException.Reason.RADIO, "Bluetooth or Wi-Fi isn't ready.")
+        a.manager.startFinding(); runCurrent()
+        assertFalse(a.state.discovering)
+        assertTrue(a.state.setupNeeded)
+        assertEquals("Can't search. Bluetooth or Wi-Fi isn't ready.", a.state.lastError)
+
+        a.manager.startFinding(); runCurrent() // retry after fixing
+        assertTrue(a.state.discovering)
+        assertFalse(a.state.setupNeeded)
+        assertNull(a.state.lastError)
+    }
+
+    @Test fun permissionErrorIsFixableButOtherErrorsAreNot() = runTest {
+        val a = node("A", "Ana")
+        a.transport.nextStartFailure = TransportException(TransportException.Reason.PERMISSION, "Permission needed.")
+        a.manager.startHosting(); runCurrent()
+        assertTrue(a.state.setupNeeded)
+
+        a.manager.clearError()
+        a.transport.nextStartFailure = TransportException(TransportException.Reason.OTHER, "Nearby error 13")
+        a.manager.startHosting(); runCurrent()
+        assertFalse(a.state.setupNeeded)
+        assertFalse(a.state.advertising)
     }
 }

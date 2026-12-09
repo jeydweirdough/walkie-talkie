@@ -1,8 +1,5 @@
 package app.walkie.ui
 
-import android.content.pm.PackageManager
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -37,7 +34,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.walkie.BuildConfig
 import app.walkie.identity.Nickname
@@ -45,6 +41,7 @@ import app.walkie.link.LinkState
 import app.walkie.link.NearbyEndpoint
 import app.walkie.link.Peer
 import app.walkie.link.PeerPhase
+import app.walkie.update.UpdateState
 
 private val BigButton = Modifier.heightIn(min = 64.dp)
 
@@ -52,24 +49,20 @@ private val BigButton = Modifier.heightIn(min = 64.dp)
 fun WalkieRoot(vm: MainViewModel) {
     val profile by vm.profile.collectAsStateWithLifecycle()
     val link by vm.link.collectAsStateWithLifecycle()
+    val update by vm.update.collectAsStateWithLifecycle()
     var editingNickname by rememberSaveable { mutableStateOf(false) }
 
     val context = LocalContext.current
+    // Action waiting for the phone to be ready (permissions, Bluetooth, Location).
     var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-    var permissionDenied by remember { mutableStateOf(false) }
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-        if (result.values.all { it }) pendingAction?.invoke() else permissionDenied = true
-        pendingAction = null
+    fun whenReady(action: () -> Unit) {
+        if (checkReadiness(context).ready) action() else pendingAction = action
     }
-    fun withPermissions(action: () -> Unit) {
-        val missing = NearbyPermissions.required().filter {
-            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isEmpty()) action() else {
-            pendingAction = action
-            permissionDenied = false
-            launcher.launch(missing.toTypedArray())
-        }
+    pendingAction?.let { action ->
+        SetupDialog(
+            onReady = { pendingAction = null; vm.clearError(); action() },
+            onDismiss = { pendingAction = null },
+        )
     }
 
     MaterialTheme {
@@ -86,10 +79,10 @@ fun WalkieRoot(vm: MainViewModel) {
                         nickname = profile.nickname!!,
                         shortId = vm.localDeviceId.take(8),
                         state = link,
-                        permissionDenied = permissionDenied,
                         actions = ConnectActions(
-                            host = { if (link.advertising) vm.stopHosting() else withPermissions(vm::startHosting) },
-                            find = { if (link.discovering) vm.stopFinding() else withPermissions(vm::startFinding) },
+                            host = { if (link.advertising) vm.stopHosting() else whenReady { vm.startHosting() } },
+                            find = { if (link.discovering) vm.stopFinding() else whenReady { vm.startFinding() } },
+                            fixSetup = { pendingAction = {} },
                             connect = vm::connect,
                             confirm = vm::confirm,
                             reject = vm::reject,
@@ -98,6 +91,12 @@ fun WalkieRoot(vm: MainViewModel) {
                             stopAll = vm::stopAll,
                             dismissError = vm::clearError,
                             editNickname = { editingNickname = true },
+                        ),
+                        update = update.takeIf { vm.updatesEnabled },
+                        updateActions = UpdateActions(
+                            check = vm::checkForUpdates,
+                            download = vm::downloadUpdate,
+                            install = vm::installUpdate,
                         ),
                     )
                 }
@@ -140,6 +139,7 @@ data class ConnectActions(
     val ping: () -> Unit = {},
     val stopAll: () -> Unit = {},
     val dismissError: () -> Unit = {},
+    val fixSetup: () -> Unit = {},
     val editNickname: () -> Unit = {},
 )
 
@@ -148,9 +148,11 @@ fun ConnectScreen(
     nickname: String,
     shortId: String,
     state: LinkState,
-    permissionDenied: Boolean = false,
     actions: ConnectActions = ConnectActions(),
     showDiagnostics: Boolean = BuildConfig.DEBUG,
+    /** null = updater disabled. */
+    update: UpdateState? = null,
+    updateActions: UpdateActions = UpdateActions(),
 ) {
     val idle = !state.advertising && !state.discovering && state.peers.isEmpty()
 
@@ -166,11 +168,11 @@ fun ConnectScreen(
                 if (idle) TextButton(onClick = actions.editNickname) { Text("Change") }
             }
         }
-        if (permissionDenied) item {
-            Banner("Nearby permissions are required to find and connect to devices.")
-        }
+        update?.let { item { UpdateCard(it, updateActions) } }
         state.lastError?.let { error ->
-            item { Banner(error, onDismiss = actions.dismissError) }
+            item {
+                Banner(error, onDismiss = actions.dismissError, fixLabel = "Fix".takeIf { state.setupNeeded }, onFix = actions.fixSetup)
+            }
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -195,6 +197,7 @@ fun ConnectScreen(
             OutlinedButton(onClick = actions.stopAll, modifier = BigButton.fillMaxWidth()) { Text("Stop all") }
         }
         if (showDiagnostics) item { DiagnosticsPanel(state) }
+        update?.let { item { VersionFooter(BuildConfig.VERSION_NAME, it, updateActions.check) } }
     }
 }
 
@@ -283,10 +286,11 @@ private fun SectionTitle(text: String) =
     Text(text, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
 
 @Composable
-private fun Banner(text: String, onDismiss: (() -> Unit)? = null) {
+private fun Banner(text: String, onDismiss: (() -> Unit)? = null, fixLabel: String? = null, onFix: () -> Unit = {}) {
     Card(Modifier.fillMaxWidth()) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(text, Modifier.weight(1f).testTag("banner"))
+            if (fixLabel != null) Button(onClick = onFix, modifier = Modifier.testTag("banner_fix")) { Text(fixLabel) }
             if (onDismiss != null) TextButton(onClick = onDismiss) { Text("OK") }
         }
     }

@@ -50,3 +50,18 @@ sealed interface TransportEvent {
 
     class Received(override val endpointId: String, val bytes: ByteArray) : TransportEvent
 }
+
+/** Transport failure with a user-facing [message] and a coarse [reason] the UI can act on. */
+class TransportException(val reason: Reason, message: String, cause: Throwable? = null) : Exception(message, cause) {
+    enum class Reason {
+        /** A runtime permission is missing — re-run the setup checklist. */
+        PERMISSION,
+
+        /** Bluetooth/Wi-Fi radio unavailable or stuck — turn radios on or toggle them. */
+        RADIO,
+
+        /** Already advertising/discovering — safe to treat as success. */
+        ALREADY_ACTIVE,
+        OTHER,
+    }
+}

@@ -14,6 +14,8 @@ import com.google.android.gms.nearby.connection.Payload
 import com.google.android.gms.nearby.connection.PayloadCallback
 import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.nearby.connection.ConnectionsStatusCodes
 import com.google.android.gms.tasks.Task
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -127,6 +129,37 @@ class NearbyTransport(context: Context) : Transport {
 /** Tiny Task -> coroutine adapter (avoids pulling in kotlinx-coroutines-play-services). */
 private suspend fun <T> Task<T>.await(): T = suspendCancellableCoroutine { cont ->
     addOnSuccessListener { cont.resume(it) }
-    addOnFailureListener { cont.resumeWithException(it) }
+    addOnFailureListener { cont.resumeWithException(it.toTransportException()) }
     addOnCanceledListener { cont.cancel() }
+}
+
+/** Maps Nearby status codes to plain-language, actionable errors. */
+internal fun Throwable.toTransportException(): TransportException {
+    if (this is TransportException) return this
+    val api = this as? ApiException ?: return TransportException(TransportException.Reason.OTHER, message ?: "Unknown error", this)
+    val code = api.statusCode
+    val name = ConnectionsStatusCodes.getStatusCodeString(code)
+    return when {
+        code == ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING || code == ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING ->
+            TransportException(TransportException.Reason.ALREADY_ACTIVE, "Already running", api)
+
+        code == ConnectionsStatusCodes.STATUS_RADIO_ERROR ->
+            TransportException(
+                TransportException.Reason.RADIO,
+                "Bluetooth or Wi-Fi isn't ready. Turn both on (no network needed) — if they are on, switch them off and on again.",
+                api,
+            )
+
+        name.startsWith("MISSING_PERMISSION") ->
+            TransportException(
+                TransportException.Reason.PERMISSION,
+                "Permission needed: ${name.removePrefix("MISSING_PERMISSION_").replace('_', ' ').lowercase()}.",
+                api,
+            )
+
+        code == ConnectionsStatusCodes.STATUS_ENDPOINT_IO_ERROR || code == ConnectionsStatusCodes.STATUS_ENDPOINT_UNKNOWN ->
+            TransportException(TransportException.Reason.OTHER, "The other phone is out of reach. Move closer and try again.", api)
+
+        else -> TransportException(TransportException.Reason.OTHER, "Nearby error $code ($name)", api)
+    }
 }

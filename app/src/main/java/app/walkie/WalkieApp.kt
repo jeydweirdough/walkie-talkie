@@ -6,6 +6,7 @@ import app.walkie.identity.KeystoreIdentity
 import app.walkie.identity.ProfileStore
 import app.walkie.link.LinkManager
 import app.walkie.transport.NearbyTransport
+import app.walkie.update.UpdateManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,5 +33,11 @@ class AppGraph(app: Application) {
         localNickname = { profile.state.value.nickname ?: "?" },
         scope = scope,
         clock = SystemClock::elapsedRealtime,
+    )
+    val updates = UpdateManager(
+        context = app,
+        scope = scope,
+        repo = BuildConfig.UPDATE_REPO,
+        currentVersion = BuildConfig.VERSION_NAME,
     )
 }
