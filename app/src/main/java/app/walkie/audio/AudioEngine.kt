@@ -90,7 +90,7 @@ class AudioEngine(context: Context) : VoiceIo {
         framesPlayed = jitter.played,
         lateOrStale = jitter.lateOrStale,
         missing = jitter.missing,
-        overflow = jitter.overflow,
+        overflow = jitter.overflow + jitter.trimmed,
         bufferedFrames = jitter.size,
         route = router.describe(),
         effects = effects,
@@ -145,7 +145,9 @@ class AudioEngine(context: Context) : VoiceIo {
                 AudioFormat.Builder().setSampleRate(Codecs.SAMPLE_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()
             )
-            .setBufferSizeInBytes(maxOf(minBuf, Codecs.FRAME_SAMPLES * 2 * 3))
+            // Smallest buffer the device allows: the loop keeps it full, so its size IS the playback delay.
+            .setBufferSizeInBytes(maxOf(minBuf, Codecs.FRAME_SAMPLES * 2))
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         val silence = ShortArray(Codecs.FRAME_SAMPLES)

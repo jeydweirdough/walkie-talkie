@@ -22,8 +22,12 @@ interface Transport {
     suspend fun acceptConnection(endpointId: String)
     suspend fun rejectConnection(endpointId: String)
 
-    /** Reliable, ordered, fire-and-forget delivery of a small message (< 32 KB). */
-    fun send(endpointId: String, bytes: ByteArray)
+    /**
+     * Reliable, ordered, fire-and-forget delivery of a small message (< 32 KB).
+     * [droppable] messages (live voice) are discarded instead of queued when the link is backed up,
+     * so delay can't pile up and control messages never wait behind stale audio.
+     */
+    fun send(endpointId: String, bytes: ByteArray, droppable: Boolean = false)
     fun disconnect(endpointId: String)
 
     /** Stops advertising, discovery and drops all connections. */

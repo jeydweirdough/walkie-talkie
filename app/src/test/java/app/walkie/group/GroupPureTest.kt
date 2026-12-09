@@ -120,6 +120,16 @@ class GroupPureTest {
         assertEquals(6, j.overflow)
     }
 
+    @Test fun jitterBufferCatchesUpAfterABurstInsteadOfStayingLate() {
+        val j = JitterBuffer(targetFrames = 3)
+        repeat(3) { j.push(it, frame(it)) }
+        j.pop() // playing
+        repeat(12) { j.push(3 + it, frame(3 + it)) } // radio stalled, then flushed 240 ms at once
+        j.pop()
+        assertTrue("backlog trimmed to target", j.size <= 3)
+        assertTrue(j.trimmed > 0)
+    }
+
     @Test fun muLawRoundTripIsClose() {
         val pcm = ShortArray(320) { (8_000 * sin(it / 5.0)).toInt().toShort() }
         val back = MuLaw.decode(MuLaw.encode(pcm))

@@ -51,6 +51,7 @@ class JitterBuffer(private val targetFrames: Int = 3, private val capacity: Int 
     var missing = 0L; private set
     var overflow = 0L; private set
     var played = 0L; private set
+    var trimmed = 0L; private set
 
     val size: Int @Synchronized get() = frames.size
 
@@ -79,6 +80,15 @@ class JitterBuffer(private val targetFrames: Int = 3, private val capacity: Int 
             missing += (frames.firstKey() - next).toLong()
             next = frames.firstKey()
         }
+        // Catch up: if a burst arrived (radio stalled then flushed), skip the oldest audio instead of
+        // playing everything late. Keeps the delay at the target rather than letting it grow all turn.
+        if (frames.size > targetFrames + CATCH_UP_SLACK) {
+            while (frames.size > targetFrames) {
+                frames.remove(frames.firstKey())
+                trimmed++
+            }
+            next = frames.firstKey()
+        }
         val frame = frames.remove(next)
         next++
         if (frame == null) {
@@ -90,6 +100,10 @@ class JitterBuffer(private val targetFrames: Int = 3, private val capacity: Int 
         missingRun = 0
         played++
         return frame
+    }
+
+    private companion object {
+        const val CATCH_UP_SLACK = 3 // tolerate 60 ms above target before trimming
     }
 
     @Synchronized

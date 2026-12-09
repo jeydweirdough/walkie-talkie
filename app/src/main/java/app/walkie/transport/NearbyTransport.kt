@@ -1,11 +1,14 @@
 package app.walkie.transport
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
 import com.google.android.gms.nearby.connection.ConnectionInfo
 import com.google.android.gms.nearby.connection.ConnectionLifecycleCallback
+import com.google.android.gms.nearby.connection.ConnectionOptions
+import com.google.android.gms.nearby.connection.ConnectionType
 import com.google.android.gms.nearby.connection.ConnectionResolution
 import com.google.android.gms.nearby.connection.DiscoveredEndpointInfo
 import com.google.android.gms.nearby.connection.DiscoveryOptions
@@ -48,7 +51,9 @@ class NearbyTransport(context: Context) : Transport {
             }
         }
 
-        override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) = Unit
+        override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {
+            if (update.status != PayloadTransferUpdate.Status.IN_PROGRESS) inFlight.remove(update.payloadId)
+        }
     }
 
     private val lifecycleCallback = object : ConnectionLifecycleCallback() {
@@ -83,7 +88,10 @@ class NearbyTransport(context: Context) : Transport {
     }
 
     override suspend fun startAdvertising(localName: String) {
-        val options = AdvertisingOptions.Builder().setStrategy(STRATEGY).build()
+        // DISRUPTIVE: let Nearby move the link from Bluetooth to a Wi-Fi P2P/hotspot channel as soon as it can
+        // (much lower latency/higher bandwidth). We never need the phone's normal Wi-Fi network.
+        val options = AdvertisingOptions.Builder().setStrategy(STRATEGY)
+            .setConnectionType(ConnectionType.DISRUPTIVE).setLowPower(false).build()
         client.startAdvertising(localName, SERVICE_ID, lifecycleCallback, options).await()
     }
 
@@ -96,7 +104,8 @@ class NearbyTransport(context: Context) : Transport {
     override fun stopDiscovery() = client.stopDiscovery()
 
     override suspend fun requestConnection(localName: String, endpointId: String) {
-        client.requestConnection(localName, endpointId, lifecycleCallback).await()
+        val options = ConnectionOptions.Builder().setConnectionType(ConnectionType.DISRUPTIVE).setLowPower(false).build()
+        client.requestConnection(localName, endpointId, lifecycleCallback, options).await()
     }
 
     override suspend fun acceptConnection(endpointId: String) {
@@ -107,9 +116,26 @@ class NearbyTransport(context: Context) : Transport {
         client.rejectConnection(endpointId).await()
     }
 
-    override fun send(endpointId: String, bytes: ByteArray) {
-        client.sendPayload(endpointId, Payload.fromBytes(bytes))
-            .addOnFailureListener { Log.w(TAG, "send to $endpointId failed: ${it.message}") }
+    /** Outgoing payloads not yet fully transferred: payloadId -> (endpoint, sentAt). */
+    private val inFlight = java.util.concurrent.ConcurrentHashMap<Long, Pair<String, Long>>()
+
+    @Volatile var droppedFrames = 0L
+        private set
+
+    override fun send(endpointId: String, bytes: ByteArray, droppable: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        // Entries we never got a completion for (shouldn't happen) expire so audio can't be blocked forever.
+        inFlight.entries.removeIf { now - it.value.second > STALE_MS }
+        if (droppable && inFlight.values.count { it.first == endpointId } >= MAX_AUDIO_BACKLOG) {
+            droppedFrames++
+            return
+        }
+        val payload = Payload.fromBytes(bytes)
+        inFlight[payload.id] = endpointId to now
+        client.sendPayload(endpointId, payload).addOnFailureListener {
+            inFlight.remove(payload.id)
+            Log.w(TAG, "send to $endpointId failed: ${it.message}")
+        }
     }
 
     override fun disconnect(endpointId: String) = client.disconnectFromEndpoint(endpointId)
@@ -123,6 +149,9 @@ class NearbyTransport(context: Context) : Transport {
     private companion object {
         const val TAG = "WT.Nearby"
         const val SERVICE_ID = "app.walkie.link.v1"
+        /** ~80 ms of voice may wait in the radio queue; anything older is dropped, not delayed. */
+        const val MAX_AUDIO_BACKLOG = 4
+        const val STALE_MS = 1_000L
         val STRATEGY: Strategy = Strategy.P2P_STAR
     }
 }

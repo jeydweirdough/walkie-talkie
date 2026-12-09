@@ -99,7 +99,7 @@ class FakeTransport(val endpointId: String, private val net: FakeNetwork) : Tran
 
     var sentBytes = 0L
 
-    override fun send(endpointId: String, bytes: ByteArray) {
+    override fun send(endpointId: String, bytes: ByteArray, droppable: Boolean) {
         if (endpointId !in connected) return // Nearby fails the task asynchronously; nothing delivered
         sentBytes += bytes.size
         val out = outgoingFilter(bytes) ?: return

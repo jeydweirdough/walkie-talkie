@@ -128,7 +128,8 @@ class LinkManager(
         _state.update { it.copy(advertising = false, discovering = false) }
     }
 
-    fun send(peer: LinkPeer, payload: ByteArray) = send(peer.endpointId, WireMessage.App(payload))
+    fun send(peer: LinkPeer, payload: ByteArray, droppable: Boolean = false) =
+        send(peer.endpointId, WireMessage.App(payload), droppable)
 
     // ---- events --------------------------------------------------------------------
 
@@ -247,9 +248,9 @@ class LinkManager(
         }
     }
 
-    private fun send(endpointId: String, message: WireMessage) {
+    private fun send(endpointId: String, message: WireMessage, droppable: Boolean = false) {
         try {
-            transport.send(endpointId, WireCodec.encode(message))
+            transport.send(endpointId, WireCodec.encode(message), droppable)
         } catch (e: Exception) {
             log("Send failed: ${e.message}")
         }

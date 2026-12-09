@@ -505,7 +505,7 @@ class GroupSession(
         for (m in info.members) {
             if (!m.online || m.channelId != msg.channelId || m.deviceId == from) continue
             if (m.deviceId == selfId) playIfListening(msg)
-            else members[m.deviceId]?.let { link.send(it, bytes); relayed++ }
+            else members[m.deviceId]?.let { link.send(it, bytes, droppable = true); relayed++ }
         }
         if (relayed > 0) _state.update { it.copy(relayedFrames = it.relayedFrames + relayed) }
     }
@@ -682,7 +682,8 @@ class GroupSession(
             TxState.TALKING -> sendAudio(frame)
             TxState.REQUESTING -> {
                 pending.addLast(frame)
-                while (pending.size > 15) pending.removeFirst()
+                // Keep only the newest 100 ms: older speech would make every listener lag behind for the whole turn.
+                while (pending.size > MAX_PENDING_FRAMES) pending.removeFirst()
             }
             else -> Unit
         }
@@ -692,7 +693,7 @@ class GroupSession(
         val msg = GroupMsg.Audio(s.channelId, txSeq++, frame.codec, frame.payload)
         txBytesThisTurn += frame.payload.size
         _state.update { it.copy(sentFrames = it.sentFrames + 1, sentBytes = it.sentBytes + frame.payload.size) }
-        if (s.isCoordinator) relay(selfId, msg) else coordinator?.let { link.send(it, GroupCodec.encode(msg)) }
+        if (s.isCoordinator) relay(selfId, msg) else coordinator?.let { link.send(it, GroupCodec.encode(msg), droppable = true) }
     }
 
     private fun playIfListening(msg: GroupMsg.Audio) {
@@ -753,6 +754,8 @@ class GroupSession(
 
     private fun randomHex(bytes: Int) = ByteArray(bytes).also(random::nextBytes).toHex()
 }
+
+private const val MAX_PENDING_FRAMES = 5
 
 private fun TransportException.Reason.fixable() =
     this == TransportException.Reason.PERMISSION || this == TransportException.Reason.RADIO
